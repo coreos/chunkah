@@ -1,5 +1,6 @@
 mod alpm;
 mod bigfiles;
+mod dpkg;
 mod rpm;
 mod xattr;
 
@@ -150,7 +151,14 @@ impl ComponentsRepos {
             repos.push(Box::new(repo));
         }
 
-        // Other backends (e.g. deb, apk, pip, etc.) would go here...
+        if let Some(repo) = dpkg::DpkgRepo::load(rootfs, files, default_mtime_clamp)
+            .context("loading dpkg database")?
+        {
+            tracing::info(repo = "dpkg", "loaded repo");
+            repos.push(Box::new(repo));
+        }
+
+        // Other backends (e.g. apk, pip, etc.) would go here...
 
         Ok(Self {
             repos,

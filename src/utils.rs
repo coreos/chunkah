@@ -10,6 +10,39 @@ use ocidir::cap_std::{self, fs::Dir};
 
 use crate::components::{FileType, SECS_PER_DAY, STABILITY_LOOKBACK_DAYS, STABILITY_PERIOD_DAYS};
 
+pub struct Canonicalizer<'a> {
+    rootfs: &'a Dir,
+    files: &'a crate::components::FileMap,
+    cache: HashMap<Utf8PathBuf, Utf8PathBuf>
+}
+
+impl<'a> Canonicalizer<'a> {
+    pub fn new(rootfs: &'a Dir, files: &'a crate::components::FileMap) -> Self {
+        Self {
+            rootfs,
+            files,
+            cache: HashMap::new()
+        }
+    }
+
+    pub fn canonicalize_parent_path(&mut self, path: impl AsRef<Utf8Path>) -> Result<Utf8PathBuf> {
+        canonicalize_parent_path(
+            &self.rootfs,
+            &self.files,
+            path.as_ref(),
+            &mut self.cache
+        )
+    }
+
+    pub fn get_root(&self) -> &'a Dir {
+        self.rootfs
+    }
+
+    pub fn get_file_map(&self) -> &'a crate::components::FileMap {
+        self.files
+    }
+}
+
 pub fn get_current_epoch() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
