@@ -119,12 +119,18 @@ struct DebMetadata {
 }
 
 #[derive(Default)]
+struct DpkgFileDiversion {
+    /// The path to where the file was diverted
+    to: Utf8PathBuf,
+
+    /// The package that applied the diversion, or `None` if the diversion was local/manual
+    owner: Option<String>,
+}
+
+#[derive(Default)]
 struct DebPackage {
     /// The package's control metadata
     metadata: DebMetadata,
-
-    /// File diversions applied to this package
-    diversions: HashMap<Utf8PathBuf, Utf8PathBuf>,
 
     /// The list of configuration files installed/managed by the package
     conffiles: Vec<Utf8PathBuf>,
@@ -150,18 +156,17 @@ impl DpkgRepo {
 
         let pkgs = read_status(
             BufReader::new(rootfs.open(DPKG_STATUS_PATH)?),
-            diversions,
+            &diversions,
             &mut canonicalizer
         )?;
-
-        load_from_pkgs(pkgs, &mut canonicalizer, now).map(|repo| Some(repo))
+        load_from_pkgs(pkgs, diversions, &mut canonicalizer, now).map(|repo| Some(repo))
     }
 
     /// Reads the contents of the dpkg status file (essentially just a concatenation of the control
     /// files of every installed package, with some additional fields) into a package listing.
     fn read_status(
         mut status: impl BufRead,
-        mut diversions: HashMap<String, HashMap<Utf8PathBuf, Utf8PathBuf>>,
+        diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Vec<DebPackage>> {
         let mut partial = String::new();
@@ -171,7 +176,7 @@ impl DpkgRepo {
             partial += line?;
 
             if let Streaming::Item(remainder, pp) = oma_debcontrol::parse_streaming(&partial)? {
-                pkgs.push(DebPackage::from_control(pp, &mut diversions, canonicalizer)?);
+                pkgs.push(DebPackage::from_control(pp, diversions, canonicalizer)?);
                 partial = remainder.to_owned();
             }
         }
@@ -193,7 +198,8 @@ impl DpkgRepo {
     /// hashes and configuration file paths to component IDs.
     fn load_from_pkgs(
         mut pkgs: Vec<DebPackage>,
-        canonicalizer: &mut Canonicalizer<'_>
+        diversions: HashMap<Utf8PathBuf, DpkgFileDiversion>,
+        canonicalizer: &mut Canonicalizer<'_>,
         now: u64
     ) -> Result<Self> {
         let mut components: IndexMap<String, (u64, f64)> = IndexMap::new();
@@ -263,7 +269,7 @@ impl DpkgRepo {
 
             // Collect installed file paths
             if pkg.has_installed_files() {
-                for path in pkg.get_file_list(canonicalizer)?.into_iter() {
+                for path in pkg.get_file_list(canonicalizer, &diversions)?.into_iter() {
                     path_to_components.entry(path).push(component_id);
                 }
             }
@@ -309,7 +315,7 @@ impl DebPackage {
     /// Reads the state of an installed Debian package from the given control paragraph
     fn from_control(
         pp: Paragraph<'_>,
-        diversions: &mut HashMap<String, HashMap<Utf8PathBuf, Utf8PathBuf>>,
+        diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer; &mut Canonicalizer<'_>,
     ) -> Result<Self> {
         let pp_map = control_paragraph_to_hashmap(pp);
@@ -318,12 +324,10 @@ impl DebPackage {
         ).unwrap_or(Vec::new());
 
         let metadata = DebMetadata::try_from(pp_map)?;
-        let pkg_diversions = diversions.remove(&metadata.name).unwrap_or(HashMap::new());
-        let conffiles = resolve_file_list(conffiles, &pkg_diversions, canonicalizer);
+        let conffiles = resolve_file_list(conffiles, &diversions, &metadata.name, canonicalizer);
 
         Ok(Self {
             metadata,
-            diversions: pkg_diversions,
             conffiles,
         })
     }
@@ -384,9 +388,18 @@ impl DebPackage {
 
     /// Reads the list of installed file paths for this package, accounting for any diversions.
     /// File paths are not canonicalized, and are exactly as reported by the package's .list file.
-    fn get_file_list(&self, canonicalizer: &mut Canonicalizer<'_>) -> Result<Vec<Utf8PathBuf>> {
+    fn get_file_list(
+        &self,
+        diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
+        canonicalizer: &mut Canonicalizer<'_>
+    ) -> Result<Vec<Utf8PathBuf>> {
         if let Some(pkg_file_list) = self.get_pkg_info(rootfs, "list")? {
-            resolve_file_list(read_file_list(pkg_file_list)?, &self.diversions, canonicalizer)
+            resolve_file_list(
+                read_file_list(pkg_file_list)?,
+                diversions,
+                self.metadata.name,
+                canonicalizer
+            )
         } else {
             if self.has_installed_files() {
                 // if we have reason to believe installed files exist, print a warning
@@ -706,11 +719,11 @@ fn read_file_list(file_list: impl Read) -> Result<Vec<Utf8PathBuf>> {
         .collect()
 }
 
-/// Reads a diversions file, mapping package names to the paths within that package that have
-/// been diverted. The inner map is keyed on the original path, and yields the diverted path.
+/// Reads a diversions file, mapping diverted file paths to their destination, and the package that
+/// diverted the file (if applicable).
 fn read_diversions(
     diversion_file: impl Read
-) -> Result<HashMap<String, HashMap<Utf8PathBuf, Utf8PathBuf>>> {
+) -> Result<HashMap<Utf8PathBuf, DpkgFileDiversion>> {
     let mut diversion_lines = BufReader::new(diversion_file).lines();
     let mut diversions = HashMap::new();
 
@@ -721,10 +734,10 @@ fn read_diversions(
         let divert_pkg = diversion_lines.next()
             .ok_or(anyhow::anyhow!("Unexpected EOF in diversion file"))??;
 
-        diversions.entry(divert_pkg).or_default().insert(
-            Utf8PathBuf::from_str(&divert_from),
-            Utf8PathBuf::from_str(&divert_to)
-        );
+        diversions.entry(divert_from).or_default() = DpkgFileDiversion {
+            to: divert_to,
+            owner: if divert_pkg != ":" { Some(divert_pkg) } else { None },
+        };
     }
 
     return Ok(diversions)
@@ -734,15 +747,23 @@ fn read_diversions(
 /// any) before canonicalizing away any symbolic links.
 fn resolve_file_list(
     paths: impl IntoIterator<Utf8PathBuf>,
-    diversions: &HashMap<Utf8PathBuf, Utf8PathBuf>,
+    diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
+    pkg_name: &str,
     canonicalizer: &mut Canonicalizer<'_>,
 ) -> Result<Vec<Utf8PathBuf>> {
     paths.into_iter()
         .map(|path| {
-            let new_path = if let Some(diverted_to) = diversions.get(&path) {
-                diverted_to
+            let new_path = if let Some(diversion) = diversions.get(&path) {
+                if let Some(owner) = &diversion.owner && owner == pkg_name {
+                    // If the package owns the diversion, that most likely means it installed a new
+                    // file to the original path, so we use that
+                    &path
+                } else {
+                    // something else diverted this path, return the diverted path
+                    &diversion.to
+                }
             } else {
-                path
+                &path
             };
 
             let canonical = canonicalizer.canonicalize_parent_path(&new_path)
