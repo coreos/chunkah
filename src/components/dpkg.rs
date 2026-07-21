@@ -1,6 +1,5 @@
-use std::cmd::Ordering;
-use std::collections::HashMap;
-use std::fs::File;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::str::FromStr;
@@ -9,17 +8,16 @@ use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std_ext::cap_std::{
     fs::{Dir, File},
-    time::{SystemClock, SystemTime},
+    time::SystemClock,
 };
 use debian_changelog::ChangeLog;
-use flate2::read::GzDecorder;
-use oma_debcontrol::{Field, Paragraph, Streaming};
+use flate2::read::GzDecoder;
 use openssl::hash::{Hasher, MessageDigest};
 use indexmap::IndexMap;
 
 use crate::{
     components::{ComponentId, ComponentInfo, ComponentsRepo, FileMap},
-    utils::{Canonicalizer, calculate_stability, canonicalize_parent_path},
+    utils::{Canonicalizer, calculate_stability},
 };
 
 const REPO_NAME: &str = "dpkg";
@@ -56,7 +54,7 @@ const DPKG_INFO_CHECKSUMS_EXT: &str = "md5sums";
 const DPKG_CHANGELOG_FILENAME: &str = "changelog.Debian.gz";
 
 /// Alternate names for files that _might_ be Debian changelogs
-const DPKG_CHANGELOG_ALT_FILENAMES: &[&str] = [ "changelog.gz", "NEWS.gz" ];
+const DPKG_CHANGELOG_ALT_FILENAMES: &[&str] = &[ "changelog.gz", "NEWS.gz" ];
 
 /// MD5 checksum of an empty/null file
 const EMPTY_FILE_MD5SUM: &str = "d41d8cd98f00b204e9800998ecf8427e";
@@ -87,10 +85,13 @@ pub struct DpkgRepo {
     orphan_digest_index: HashMap<String, ComponentId>,
 }
 
+/// Helper Iterator for parsing control files.
+struct DebControlIterator<I>(I);
+
 /// Debian package configuration state.
 ///
 /// See https://sources.debian.org/src/dpkg/1.23.7/lib/dpkg/dpkg-db.h#L178-L187
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum DebStatus {
     #[default] NotInstalled,
     ConfigFiles,
@@ -102,7 +103,7 @@ enum DebStatus {
     Installed,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct DebMetadata {
     /// Name of the package.
     name: String,
@@ -118,7 +119,7 @@ struct DebMetadata {
     status: DebStatus,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct DpkgFileDiversion {
     /// The path to where the file was diverted
     to: Utf8PathBuf,
@@ -127,7 +128,7 @@ struct DpkgFileDiversion {
     owner: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct DebPackage {
     /// The package's control metadata
     metadata: DebMetadata,
@@ -149,45 +150,32 @@ impl DpkgRepo {
         let mut canonicalizer = Canonicalizer::new(rootfs, files);
 
         let diversions = if rootfs.is_file(DPKG_DIVERSIONS_PATH) {
-            read_diversions(rootfs.open(DPKG_DIVERSIONS_PATH)?)
+            read_diversions(rootfs.open(DPKG_DIVERSIONS_PATH)?)?
         } else {
             HashMap::new()
         };
 
-        let pkgs = read_status(
+        let pkgs = Self::read_status(
             BufReader::new(rootfs.open(DPKG_STATUS_PATH)?),
             &diversions,
             &mut canonicalizer
         )?;
-        load_from_pkgs(pkgs, diversions, &mut canonicalizer, now).map(|repo| Some(repo))
+        Self::load_from_pkgs(pkgs, diversions, &mut canonicalizer, now).map(|repo| Some(repo))
     }
 
     /// Reads the contents of the dpkg status file (essentially just a concatenation of the control
     /// files of every installed package, with some additional fields) into a package listing.
     fn read_status(
-        mut status: impl BufRead,
+        status_file: impl BufRead,
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Vec<DebPackage>> {
-        let mut partial = String::new();
-        let mut pkgs: Vec<DebPackage> = Vec::new();
-
-        for line in status.lines() {
-            partial += line?;
-
-            if let Streaming::Item(remainder, pp) = oma_debcontrol::parse_streaming(&partial)? {
-                pkgs.push(DebPackage::from_control(pp, diversions, canonicalizer)?);
-                partial = remainder.to_owned();
-            }
-        }
-
-        if !partial.is_empty() {
-            if let Some(pp) = oma_debcontrol::parse_finish(&partial)? {
-                pkgs.push(DebPackage::from_control(pp, diversions, canonicalizer)?);
-            }
-        }
-
-        return pkgs;
+        DebControlIterator(status_file.lines())
+            .map(|res| {
+                res.map(|stanza| DebPackage::from_control(stanza, diversions, canonicalizer))
+                    .flatten()
+            })
+            .collect()
     }
 
     /// Builds the component repository from a list of installed packages by reading the file lists
@@ -197,7 +185,7 @@ impl DpkgRepo {
     /// This also builds metadata for establishing weak claims by storing mappings of known file
     /// hashes and configuration file paths to component IDs.
     fn load_from_pkgs(
-        mut pkgs: Vec<DebPackage>,
+        pkgs: Vec<DebPackage>,
         diversions: HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>,
         now: u64
@@ -207,14 +195,20 @@ impl DpkgRepo {
         let mut config_to_components: HashMap<Utf8PathBuf, Vec<ComponentId>> = HashMap::new();
         let mut orphan_digest_to_components: HashMap<String, Vec<ComponentId>> = HashMap::new();
 
-        let package_count = pkgs.len();
+        let rootfs = canonicalizer.get_root();
         for pkg in pkgs {
             let component_name = pkg.component_name();
             let entry = components.entry(component_name.to_string());
             let component_id = ComponentId(entry.index());
 
+            let file_list = if pkg.has_installed_files() {
+                pkg.get_file_list(&diversions, canonicalizer)?
+            } else {
+                Vec::new()
+            };
+
             let changelog_times = pkg.changelog_timestamps(rootfs)?;
-            let build_time = pkg.build_timestamp(rootfs)?
+            let build_time = build_timestamp(rootfs, &file_list)?
                 .unwrap_or(changelog_times.iter().next().map(|t| *t).unwrap_or(now));
             let stability = calculate_stability(&changelog_times, build_time, now);
 
@@ -238,7 +232,7 @@ impl DpkgRepo {
                         // that we may see a different stability due to variations in the build
                         // time. Simply warn so the user is aware.
                         tracing::warn!(
-                            package = %pkg.name,
+                            package = %pkg.name(),
                             "Package changelog differs from sibling with same source"
                         );
                     }
@@ -264,34 +258,32 @@ impl DpkgRepo {
                 canonicalizer.get_file_map()
             )?;
             for hash in orphan_hashes.into_iter() {
-                digest_to_components.entry(hash).or_default().push(component_id);
+                orphan_digest_to_components.entry(hash).or_default().push(component_id);
             }
 
             // Collect installed file paths
-            if pkg.has_installed_files() {
-                for path in pkg.get_file_list(canonicalizer, &diversions)?.into_iter() {
-                    path_to_components.entry(path).push(component_id);
-                }
+            for path in file_list.into_iter() {
+                path_to_components.entry(path).or_default().push(component_id);
             }
 
             // Collect configuration file paths
             if !pkg.conffiles.is_empty() {
                 for path in pkg.conffiles.into_iter() {
-                    config_to_components.entry(path).push(component_id);
+                    config_to_components.entry(path).or_default().push(component_id);
                 }
             }
         }
 
         // Prune ambiguous entries from the orphan index
-        let total_orphans = digest_to_components.size();
-        let orphan_digest_index = digest_to_components.into_iter()
+        let total_orphans = orphan_digest_to_components.len();
+        let orphan_digest_index: HashMap<String, ComponentId> = orphan_digest_to_components.into_iter()
             .filter_map(|(digest, ids)| {
                 let unique_ids: HashSet<ComponentId> = ids.into_iter().collect();
                 if unique_ids.len() > 1 {
                     tracing::trace!(digest = %digest, components = unique_ids.len(), "excluding ambiguous orphan digest");
                     None
                 } else {
-                    unique_ids.into_iter.next().map(move |id| (digest, id))
+                    unique_ids.into_iter().next().map(move |id| (digest, id))
                 }
             })
             .collect();
@@ -314,17 +306,16 @@ impl DpkgRepo {
 impl DebPackage {
     /// Reads the state of an installed Debian package from the given control paragraph
     fn from_control(
-        pp: Paragraph<'_>,
+        stanza: HashMap<String, String>,
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
-        canonicalizer; &mut Canonicalizer<'_>,
+        canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Self> {
-        let pp_map = control_paragraph_to_hashmap(pp);
-        let conffiles = pp_map.map(
-            |raw_conffiles| conffiles.lines().map(|path_str| Utf8PathBuf::from_str(path_str))
-        ).unwrap_or(Vec::new());
+        let conffiles: Vec<Utf8PathBuf> = stanza.get("Conffiles").unwrap_or(&String::new()).lines()
+            .map(|path_str| Utf8PathBuf::from(path_str))
+            .collect();
 
-        let metadata = DebMetadata::try_from(pp_map)?;
-        let conffiles = resolve_file_list(conffiles, &diversions, &metadata.name, canonicalizer);
+        let metadata = DebMetadata::try_from(stanza)?;
+        let conffiles = resolve_file_list(conffiles, &diversions, &metadata.name, canonicalizer)?;
 
         Ok(Self {
             metadata,
@@ -342,12 +333,16 @@ impl DebPackage {
         self.metadata.status
     }
 
+    fn architecture(&self) -> Option<&str> {
+        self.metadata.architecture.as_ref().map(|arch| arch.as_str())
+    }
+
     /// Convenience method for determining the component the package belongs to.
     ///
     /// If present, this will use the Source field in the package's control file, and will fall
     /// back to the package name if this field is not present.
     fn component_name(&self) -> &str {
-        if let Some(source) = self.metadata.source {
+        if let Some(source) = self.metadata.source.as_ref() {
             source.as_str()
         } else {
             self.metadata.name.as_str()
@@ -357,30 +352,30 @@ impl DebPackage {
     /// Determines if the package owns files installed on the filesystem, based on the package's
     /// installation state in the dpkg database.
     fn has_installed_files(&self) -> bool {
-       self.status() != DebStatus::ConfigFiles && self.status() != DebStatus.NotInstalled
+       self.status() != DebStatus::ConfigFiles && self.status() != DebStatus::NotInstalled
     }
 
     /// Returns a file handle to the requested package info file, if it exists.
     fn get_pkg_info(&self, rootfs: &Dir, info_file: &str) -> Result<Option<File>> {
-        let pkg_info_dir = Utf8Path::from(DPKG_INFO_PATH);
+        let pkg_info_dir = Utf8Path::new(DPKG_INFO_PATH);
 
-        if let Some(arch) = self.architecture {
+        if let Some(arch) = self.architecture() {
             let pkg_info_filepath = pkg_info_dir.join(format!(
                 "{}:{}.{}",
-                self.name,
+                self.name(),
                 arch,
                 info_file
             ));
 
-            if rootfs.is_file(&pkg_file_infopath) {
-                return rootfs.open(pkg_file_infopath).map(|f| Some(f));
+            if rootfs.is_file(&pkg_info_filepath) {
+                return rootfs.open(pkg_info_filepath).map(|f| Some(f)).map_err(anyhow::Error::from);
             }
         }
 
-        let pkg_info_filepath = pkg_info_dir.join(format!("{}.{}", self.name, info_file));
+        let pkg_info_filepath = pkg_info_dir.join(format!("{}.{}", self.name(), info_file));
 
         if rootfs.is_file(&pkg_info_filepath) {
-            rootfs.open(pkg_info_filepath).map(|f| Some(f))
+            rootfs.open(pkg_info_filepath).map(|f| Some(f)).map_err(anyhow::Error::from)
         } else {
             Ok(None)
         }
@@ -393,62 +388,21 @@ impl DebPackage {
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>
     ) -> Result<Vec<Utf8PathBuf>> {
-        if let Some(pkg_file_list) = self.get_pkg_info(rootfs, "list")? {
+        if let Some(pkg_file_list) = self.get_pkg_info(canonicalizer.get_root(), "list")? {
             resolve_file_list(
                 read_file_list(pkg_file_list)?,
                 diversions,
-                self.metadata.name,
+                self.name(),
                 canonicalizer
             )
         } else {
             if self.has_installed_files() {
                 // if we have reason to believe installed files exist, print a warning
-                tracing::warn!("Could not find file list for package, ignoring", package = self.name);
+                tracing::warn!(package = self.name(), "Could not find file list for package, ignoring");
             } else {
-                tracing::info!("File list for unpurged package not found", package = self.name)
+                tracing::info!(package = self.name(), "File list for unpurged package not found");
             }
             Ok(Vec::new())
-        }
-    }
-
-    /// Determine the effective "build timestamp" for the package.
-    ///
-    /// Debian packages do not include a build timestamp in their control files, so there is no
-    /// single source of truth for this. However, a build timestamp can _usually_ be derived from
-    /// the files installed by the package, by finding the most recent timestamp on these files.
-    ///
-    /// This will return `Ok(None)` if the package is not installed or if it is only associated with
-    /// configuration files.
-    fn build_timestamp(&self, rootfs: &Dir) -> Result<Option<u64>> {
-        if self.has_installed_files() {
-            self.files.iter()
-                .filter_map(|path| {
-                    if rootfs.is_file(path) {
-                        Some(
-                            rootfs.metadata(path)
-                                .map_err(anyhow::Error::from)
-                                .map(|metadata| metadata.modified().map_err(anyhow::Error::from))
-                                .flatten()
-                        )
-                    } else {
-                        None
-                    }
-                })
-                .max_by(|a, b| {
-                    if let (Ok(a), Ok(b)) = (a, b) {
-                        a.cmp(b)
-                    } else if a.is_ok() {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }).map(|res| res.map(|t| {
-                    t.duration_since(SystemClock::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .map_err(anyhow::Error::from)
-                }).flatten()).transpose()
-        } else {
-            Ok(None)
         }
     }
 
@@ -457,17 +411,17 @@ impl DebPackage {
     ///
     /// If no Debian-format changelog could be found, this returns `Ok(Vec::new())`.
     fn changelog_timestamps(&self, rootfs: &Dir) -> Result<Vec<u64>> {
-        let pkg_dir = Utf8Path::from(DPKG_CHANGELOG_PATH).join(self.name());
+        let pkg_dir = Utf8Path::new(DPKG_CHANGELOG_PATH).join(self.name());
 
         if !rootfs.is_dir(&pkg_dir) {
             tracing::warn!(
+                package = self.name(),
                 "Package documentation directory does not exist",
-                package = self.name()
             );
             return Ok(Vec::new());
         }
 
-        let changelog: ChangeLog = {
+        let changelog: Option<ChangeLog> = {
             let changelog_path = pkg_dir.join(DPKG_CHANGELOG_FILENAME);
 
             if rootfs.is_file(&changelog_path) {
@@ -482,10 +436,10 @@ impl DebPackage {
                 let mut changelog = None;
 
                 for alt_fname in DPKG_CHANGELOG_ALT_FILENAMES {
-                    let changelog_path = pkg_dir.join(DPKG_CHANGELOG_FILENAME);
+                    let changelog_path = pkg_dir.join(alt_fname);
 
                     if rootfs.is_file(&changelog_path) {
-                        let mut changelog_file = GzDecorder::new(rootfs.open(&changelog_path)?);
+                        let mut changelog_file = GzDecoder::new(rootfs.open(&changelog_path)?);
                         let mut changelog_contents = String::new();
 
                         changelog_file.read_to_string(&mut changelog_contents)?;
@@ -498,9 +452,9 @@ impl DebPackage {
                             break;
                         } else {
                             tracing::info!(
+                                package = self.name(),
+                                changelog = changelog_path.as_str(),
                                 "Changelog does not appear to be in Debian format, ignoring",
-                                changelog = changelog_path,
-                                package = self.name()
                             );
                         }
                     }
@@ -520,11 +474,11 @@ impl DebPackage {
             // Pass it through a reverse-order sort to be sure -- in most cases, this will not
             // modify the list; as of this writing slice::sort_by has an asymptotic that is no worse
             // than checking if the list is sorted beforehand
-            timestamps.sort_by(|a, b| a > b);
+            timestamps.sort_by(|a, b| b.cmp(a));
 
             Ok(timestamps)
         } else {
-            tracing::warn!("Could not find changelog", package = self.name());
+            tracing::warn!(package = self.name(), "Could not find changelog");
             Ok(Vec::new())
         }
     }
@@ -532,36 +486,37 @@ impl DebPackage {
     /// Returns a list of file hashes that do not correspond to a known (non-empty) file on the
     /// rootfs.
     fn get_orphan_hashes(&self, rootfs: &Dir, files: &FileMap) -> Result<Vec<String>> {
-        let mut hashes: Vec<String> = Vec::new();
-
-        if let Some(md5sums) = self.get_pkg_info(rootfs, "md5sums")? {
-            let mut md5sums = BufReader::new(md5sums).lines();
-
-            for md5sum_res in md5sums {
-                match md5sum_res.map(|line| {
-                    line.split_once("  ").ok_or(format!("Invalid md5sum line in package {self.name()}: {line}"))
-                })? {
-                    Ok(sum, path) => {
-                        // skip paths that exist on rootfs (not orphaned)
-                        if files.contains_key(Utf8Path::from(&path)) {
-                            continue;
-                        }
-
-                        // skip empty files (determined by comparing with the hash of an empty
-                        // file)
-                        if sum == EMPTY_FILE_MD5SUM {
-                            continue;
-                        }
-
-                        hashes.push(sum.to_string());
+        self.get_pkg_info(rootfs, "md5sums")?.map(|md5sums_file| {
+            BufReader::new(md5sums_file).lines()
+                .filter_map(|line| match line {
+                    Ok(line) => match line.split_once("  ") {
+                        Some((sum, path)) => {
+                            if files.contains_key(Utf8Path::new(&path)) {
+                                // exclude paths that exist on rootfs (not orphaned)
+                                None
+                            } else if sum == EMPTY_FILE_MD5SUM {
+                                // exclude empty files (determined by comparing with the hash of an
+                                // empty file)
+                                None
+                            } else {
+                                Some(Ok(sum.to_string()))
+                            }
+                        },
+                        None => {
+                            // don't blow up the rechunker just because one line is formatted
+                            // improperly
+                            tracing::warn!(
+                                package = self.name(),
+                                "Invalid md5sum line for package: {}",
+                                line
+                            );
+                            None
+                        },
                     },
-                    // don't blow up the rechunker just because one line is formatted improperly
-                    Err(msg) => tracing::warn(msg),
-                }
-            }
-        }
-
-        Ok(hashes)
+                    Err(e) => Some(Err(anyhow::Error::from(e))),
+                })
+                .collect()
+        }).unwrap_or(Ok(Vec::new()))
     }
 }
 
@@ -595,7 +550,7 @@ impl ComponentsRepo for DpkgRepo {
         rootfs: &Dir,
         path: &Utf8Path,
         file_info: &super::FileInfo
-    ) -> Vec<ComponentId> {
+    ) -> Result<Vec<ComponentId>> {
         // Start with any components that claim this as a configuration path
         let mut weak_claims = self.config_to_components
             .get(path)
@@ -639,10 +594,61 @@ impl ComponentsRepo for DpkgRepo {
     }
 }
 
+impl<I, S, E> Iterator for DebControlIterator<I>
+where
+    I: Iterator<Item = std::result::Result<S, E>>,
+    S: AsRef<str>,
+    E: std::error::Error + std::marker::Send + std::marker::Sync + 'static,
+{
+    type Item = Result<HashMap<String, String>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut stanza = HashMap::new();
+        let mut cur_field = String::new();
+
+        loop {
+            match self.0.next() {
+                Some(Ok(line)) => {
+                    let line = line.as_ref();
+
+                    if line.starts_with(char::is_whitespace) {
+                        let line = line.trim_start();
+
+                        if line.is_empty() {
+                            return Some(Ok(stanza));
+                        } else if !cur_field.is_empty() {
+                            // SAFETY: cur_field is either empty or set to the value of a field name
+                            // after it is inserted into the map
+                            stanza.get_mut(&cur_field).unwrap().push_str(&format!("\n{}", line));
+                        } else {
+                            return Some(Err(anyhow::anyhow!(
+                                "Invalid Debian control syntax: leading whitespace without preceding field\nLine: {}",
+                                line
+                            )));
+                        }
+                    } else {
+                        if let Some((field, value)) = line.split_once(':') {
+                            stanza.insert(field.to_string(), value.trim().to_string());
+                            cur_field = field.to_string();
+                        } else {
+                            return Some(Err(anyhow::anyhow!(
+                                "Invalid Debian control field: {}",
+                                line
+                            )));
+                        }
+                    }
+                },
+                Some(Err(e)) => return Some(Err(anyhow::Error::from(e))),
+                None => return None,
+            }
+        }
+    }
+}
+
 impl FromStr for DebStatus {
     type Err = anyhow::Error;
 
-    fn try_from(status_str: &str) -> Result<Self> {
+    fn from_str(status_str: &str) -> Result<Self> {
         // See https://sources.debian.org/src/dpkg/1.23.7/lib/dpkg/pkg-namevalue.c#L82-92
         match status_str {
             "not-installed" => Ok(Self::NotInstalled),
@@ -658,10 +664,10 @@ impl FromStr for DebStatus {
     }
 }
 
-impl TryFrom<HashMap<&str, String>> for DebMetadata {
+impl TryFrom<HashMap<String, String>> for DebMetadata {
     type Error = anyhow::Error;
 
-    fn try_from(pp: HashMap<&str, String>) -> Result<Self> {
+    fn try_from(mut pp: HashMap<String, String>) -> Result<Self> {
         let mut metadata = DebMetadata::default();
 
         metadata.name = pp.remove(DPKG_FIELD_PKG_NAME)
@@ -680,7 +686,7 @@ impl TryFrom<HashMap<&str, String>> for DebMetadata {
                 .ok_or(anyhow::anyhow!(
                     "Package {} has invalid status field (missing configuration status)",
                     &metadata.name
-                ))
+                ))?
                 .parse()?;
         } else {
             anyhow::bail!("Package {} missing status field", &metadata.name);
@@ -703,17 +709,13 @@ fn has_dpkg_db(rootfs: &Dir) -> Result<bool> {
     Ok(false)
 }
 
-/// Converts the given dpkg control paragraph into a HashMap indexed on field name.
-fn control_paragraph_to_hashmap<'a>(mut pp: Paragraph<'a>) -> HashMap<&'a str, String> {
-    pp.fields.into_iter().map(|field| (field.name, field.value)).collect()
-}
 
 /// Reads a list of file paths from a file/byte stream source
 fn read_file_list(file_list: impl Read) -> Result<Vec<Utf8PathBuf>> {
     BufReader::new(file_list)
         .lines()
         .map(|line_res| line_res
-            .map(|raw_path| Utf8PathBuf::from_str(raw_path))
+            .map(|raw_path| Utf8PathBuf::from(raw_path))
             .map_err(|e| anyhow::Error::from(e))
         )
         .collect()
@@ -728,14 +730,14 @@ fn read_diversions(
     let mut diversions = HashMap::new();
 
     while let Some(divert_from) = diversion_lines.next() {
-        let divert_from = from_line?;
+        let divert_from = divert_from?;
         let divert_to = diversion_lines.next()
             .ok_or(anyhow::anyhow!("Unexpected EOF in diversion file"))??;
         let divert_pkg = diversion_lines.next()
             .ok_or(anyhow::anyhow!("Unexpected EOF in diversion file"))??;
 
-        diversions.entry(divert_from).or_default() = DpkgFileDiversion {
-            to: divert_to,
+        *diversions.entry(divert_from.into()).or_default() = DpkgFileDiversion {
+            to: divert_to.into(),
             owner: if divert_pkg != ":" { Some(divert_pkg) } else { None },
         };
     }
@@ -746,7 +748,7 @@ fn read_diversions(
 /// Resolves a list of files to their canonical paths by resolving any diversions on the path (if
 /// any) before canonicalizing away any symbolic links.
 fn resolve_file_list(
-    paths: impl IntoIterator<Utf8PathBuf>,
+    paths: impl IntoIterator<Item = Utf8PathBuf>,
     diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
     pkg_name: &str,
     canonicalizer: &mut Canonicalizer<'_>,
@@ -769,13 +771,50 @@ fn resolve_file_list(
             let canonical = canonicalizer.canonicalize_parent_path(&new_path)
                 .with_context(|| format!("canonicalizing {}", new_path));
 
-            if let Ok(canonical) = canonical && canonical != new_path {
+            if let Ok(canonical) = &canonical && canonical != new_path {
                 tracing::trace!(original = %new_path, canonical = %canonical, "path canonicalized");
             }
 
             canonical
         })
         .collect()
+}
+
+/// Determine an effective "build timestamp" for a package by its file listing.
+///
+/// Debian packages do not include a build timestamp in their control files, so there is no
+/// single source of truth for this. However, a build timestamp can _usually_ be derived from
+/// the files installed by the package, by finding the most recent timestamp on these files.
+///
+/// This will return `Ok(None)` if the package is not installed or if it is only associated with
+/// configuration files.
+fn build_timestamp(rootfs: &Dir, pkg_files: &Vec<Utf8PathBuf>) -> Result<Option<u64>> {
+    pkg_files.iter()
+        .filter_map(|path| {
+            if rootfs.is_file(path) {
+                Some(
+                    rootfs.metadata(path)
+                        .map_err(anyhow::Error::from)
+                        .map(|metadata| metadata.modified().map_err(anyhow::Error::from))
+                        .flatten()
+                )
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| {
+            if let (Ok(a), Ok(b)) = (a, b) {
+                a.cmp(b)
+            } else if a.is_ok() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }).map(|res| res.map(|t| {
+            t.duration_since(SystemClock::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .map_err(anyhow::Error::from)
+        }).flatten()).transpose()
 }
 
 /// Compute the MD5 digest of a file in the rootfs

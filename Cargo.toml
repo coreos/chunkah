@@ -24,7 +24,6 @@ hex = "0.4"
 indexmap = "2"
 libc = "0.2"
 ocidir = "0.8"
-oma-debcontrol = "0.3.1"
 openssl = "0.10"
 rpm-qa = "0.3"
 serde = { version = "1", features = ["derive"] }

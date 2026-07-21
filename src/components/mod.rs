@@ -154,7 +154,7 @@ impl ComponentsRepos {
         if let Some(repo) = dpkg::DpkgRepo::load(rootfs, files, default_mtime_clamp)
             .context("loading dpkg database")?
         {
-            tracing::info(repo = "dpkg", "loaded repo");
+            tracing::info!(repo = "dpkg", "loaded repo");
             repos.push(Box::new(repo));
         }
 
