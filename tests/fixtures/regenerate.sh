@@ -56,3 +56,13 @@ podman run --rm quay.io/archlinux/archlinux:latest bash -c '
     cat /etc/pacman.conf | sed "s/#DBPath/DBPath/" > /mnt/etc/pacman.conf
     tar -C /mnt -cf - var/lib/pacman/local etc/pacman.conf
 ' | gzip -c > arch-pkgdb.tar.gz
+
+echo ">>> REGENERATING: Debian 13 (trixie) dpkg database" >&2
+podman run --rm "quay.io/lib/debian:13" bash -c '
+    apt-get update
+    apt-get install -y debootstrap
+    debootstrap --arch "$(dpkg --print-architecture)" \
+        "$(. /etc/os-release; echo "$VERSION_CODENAME")" "/mnt"
+    (find mnt/var/lib/dpkg -print0; find mnt/usr/share/doc -name "changelog*" -o -name "NEWS*" -print0) \
+        | sed -z "s;^mnt/;;" | xargs -0 tar -C /mnt -cf -
+' | gzip -c > debian-trixie-dpkgdb.tar.gz

@@ -830,3 +830,140 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
     let digest = hasher.finish().context("finalizing MD5 hash")?;
     Ok(hex::encode(digest))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> tar::Archive<flate2::read::GzDecoder<std::fs::File>> {
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("debian-trixie-dpkgdb.tar.gz");
+
+        tar::Archive::new(
+            flate2::read::GzDecoder::new(
+                std::fs::File::open(fixture_path).unwrap()
+            )
+        )
+    }
+
+    #[test]
+    fn test_read_diversions() {
+        let expected_diversions: HashMap<Utf8PathBuf, DpkgFileDiversion> = HashMap::from([
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libhistory.so.8.2"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libhistory.so.8.2.usr-is-merged"),
+                    owner: Some(String::from("libreadline8t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libreadline.so.8"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libreadline.so.8.usr-is-merged"),
+                    owner: Some(String::from("libreadline8t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libe2p.so.2"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libe2p.so.2.usr-is-merged"),
+                    owner: Some(String::from("libext2fs2t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libext2fs.so.2.4"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libext2fs.so.2.4.usr-is-merged"),
+                    owner: Some(String::from("libext2fs2t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib64/ld-linux-x86-64.so.2.usr-is-merged"),
+                    owner: Some(String::from("libc6")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libext2fs.so.2"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libext2fs.so.2.usr-is-merged"),
+                    owner: Some(String::from("libext2fs2t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libhistory.so.8"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libhistory.so.8.usr-is-merged"),
+                    owner: Some(String::from("libreadline8t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libreadline.so.8.2"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libreadline.so.8.2.usr-is-merged"),
+                    owner: Some(String::from("libreadline8t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libe2p.so.2.3"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libe2p.so.2.3.usr-is-merged"),
+                    owner: Some(String::from("libext2fs2t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/libx32"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/.libx32.usr-is-merged"),
+                    owner: Some(String::from("base-files")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib32"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/.lib32.usr-is-merged"),
+                    owner: Some(String::from("base-files")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/libo32"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/.libo32.usr-is-merged"),
+                    owner: Some(String::from("base-files")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libtirpc.so.3"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libtirpc.so.3.usr-is-merged"),
+                    owner: Some(String::from("libtirpc3t64")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/lib/x86_64-linux-gnu/libtirpc.so.3.0.0"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/lib/x86_64-linux-gnu/libtirpc.so.3.0.0.usr-is-merged"),
+                    owner: Some(String::from("libtirpc3t64")),
+                },
+            ),
+        ]);
+
+        let mut debian_fixture = fixture();
+        let diversion_file = debian_fixture.entries()
+            .unwrap()
+            .filter(|res| if let Ok(entry) = res {
+                entry.path().unwrap() == Path::new("var/lib/dpkg/diversions")
+            } else {
+                true
+            })
+            .next()
+            .unwrap()
+            .unwrap();
+        let diversions = read_diversions(diversion_file).unwrap();
+
+        assert_eq!(expected_diversions, diversions);
+    }
+}
