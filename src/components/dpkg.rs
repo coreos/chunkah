@@ -606,12 +606,13 @@ where
         let mut stanza = HashMap::new();
         let mut cur_field = String::new();
 
+        // Debian control file format: https://www.debian.org/doc/debian-policy/ch-controlfields.html
         loop {
             match self.0.next() {
                 Some(Ok(line)) => {
                     let line = line.as_ref();
 
-                    if line.starts_with(char::is_whitespace) {
+                    if line.starts_with(char::is_whitespace) || line.is_empty() {
                         let line = line.trim_start();
 
                         if line.is_empty() {
@@ -639,7 +640,7 @@ where
                     }
                 },
                 Some(Err(e)) => return Some(Err(anyhow::Error::from(e))),
-                None => return None,
+                None => return if stanza.is_empty() { None } else { Some(Ok(stanza)) },
             }
         }
     }
