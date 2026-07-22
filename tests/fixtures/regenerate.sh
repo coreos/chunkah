@@ -59,10 +59,11 @@ podman run --rm quay.io/archlinux/archlinux:latest bash -c '
 
 echo ">>> REGENERATING: Debian 13 (trixie) dpkg database" >&2
 podman run --rm "quay.io/lib/debian:13" bash -c '
-    apt-get update
-    apt-get install -y debootstrap
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update >&2
+    apt-get install -y debootstrap >&2
     debootstrap --arch "$(dpkg --print-architecture)" \
-        "$(. /etc/os-release; echo "$VERSION_CODENAME")" "/mnt"
-    (find mnt/var/lib/dpkg -print0; find mnt/usr/share/doc -name "changelog*" -o -name "NEWS*" -print0) \
-        | sed -z "s;^mnt/;;" | xargs -0 tar -C /mnt -cf -
+        "$(. /etc/os-release; echo "$VERSION_CODENAME")" "/mnt" >&2
+    find mnt/usr/share/doc -type f \( -name "changelog*" -o -name "NEWS*" \) -print0) \
+        | sed -z "s;^mnt/;;" | xargs -0 tar -C /mnt -cf - var/lib/dpkg
 ' | gzip -c > debian-trixie-dpkgdb.tar.gz
