@@ -310,7 +310,7 @@ impl DebPackage {
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Self> {
-        let conffiles: Vec<Utf8PathBuf> = stanza.get("Conffiles").unwrap_or(&String::new()).lines()
+        let conffiles: Vec<Utf8PathBuf> = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
             .map(|path_str| Utf8PathBuf::from(path_str))
             .collect();
 
@@ -388,7 +388,7 @@ impl DebPackage {
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>
     ) -> Result<Vec<Utf8PathBuf>> {
-        if let Some(pkg_file_list) = self.get_pkg_info(canonicalizer.get_root(), "list")? {
+        if let Some(pkg_file_list) = self.get_pkg_info(canonicalizer.get_root(), DPKG_INFO_LIST_EXT)? {
             resolve_file_list(
                 read_file_list(pkg_file_list)?,
                 diversions,
@@ -486,7 +486,7 @@ impl DebPackage {
     /// Returns a list of file hashes that do not correspond to a known (non-empty) file on the
     /// rootfs.
     fn get_orphan_hashes(&self, rootfs: &Dir, files: &FileMap) -> Result<Vec<String>> {
-        self.get_pkg_info(rootfs, "md5sums")?.map(|md5sums_file| {
+        self.get_pkg_info(rootfs, DPKG_INFO_CHECKSUMS_EXT)?.map(|md5sums_file| {
             BufReader::new(md5sums_file).lines()
                 .filter_map(|line| match line {
                     Ok(line) => match line.split_once("  ") {
