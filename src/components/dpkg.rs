@@ -834,19 +834,43 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
+    use flate2::read::GzDecoder;
+    use tempfile::TempDir;
+
     use super::*;
 
-    fn fixture() -> tar::Archive<flate2::read::GzDecoder<std::fs::File>> {
+    fn fixture(fixture_name: Option<&str>) -> tar::Archive<GzDecoder<std::fs::File>> {
         let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fixtures")
-            .join("debian-trixie-dpkgdb.tar.gz");
+            .join(fixture_name.unwrap_or("debian-trixie-dpkgdb.tar.gz"));
 
         tar::Archive::new(
-            flate2::read::GzDecoder::new(
+            GzDecoder::new(
                 std::fs::File::open(fixture_path).unwrap()
             )
         )
+    }
+
+    fn unpack_fixture(fixture_name: Option<&str>) -> (TempDir, Dir) {
+        let tempdir = tempfile::tempdir().unwrap();
+        fixture(fixture_name).unpack(tempdir.path()).unwrap();
+
+        let dir = Dir::open_ambient_dir(tempdir.path(), ambient_authority()).unwrap();
+        (tempdir, dir)
+    }
+
+    #[test]
+    fn detects_fs_with_dpkg_database() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+        assert!(has_dpkg_db(&rootfs).unwrap())
+    }
+
+    #[test]
+    fn ignores_fs_without_dpkg_database() {
+        let (_tempdir, rootfs) = unpack_fixture(Some("arch-pkgdb.tar.gz"));
+        assert!(!has_dpkg_db(&rootfs).unwrap())
     }
 
     #[test]
@@ -952,7 +976,7 @@ mod tests {
             ),
         ]);
 
-        let mut debian_fixture = fixture();
+        let mut debian_fixture = fixture(None);
         let diversion_file = debian_fixture.entries()
             .unwrap()
             .filter(|res| if let Ok(entry) = res {
