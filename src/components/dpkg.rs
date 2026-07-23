@@ -156,8 +156,7 @@ impl DpkgRepo {
         };
 
         let pkgs = Self::read_status(
-            BufReader::new(rootfs.open(DPKG_STATUS_PATH)?),
-            &diversions,
+            rootfs.open(DPKG_STATUS_PATH)?,
             &mut canonicalizer
         )?;
         Self::load_from_pkgs(pkgs, diversions, &mut canonicalizer, now).map(|repo| Some(repo))
@@ -166,15 +165,11 @@ impl DpkgRepo {
     /// Reads the contents of the dpkg status file (essentially just a concatenation of the control
     /// files of every installed package, with some additional fields) into a package listing.
     fn read_status(
-        status_file: impl BufRead,
-        diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
+        status_file: impl Read,
         canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Vec<DebPackage>> {
-        DebControlIterator(status_file.lines())
-            .map(|res| {
-                res.map(|stanza| DebPackage::from_control(stanza, diversions, canonicalizer))
-                    .flatten()
-            })
+        DebControlIterator(BufReader::new(status_file).lines())
+            .map(|res| res.map(|stanza| DebPackage::from_control(stanza, canonicalizer)).flatten())
             .collect()
     }
 
@@ -208,7 +203,7 @@ impl DpkgRepo {
             };
 
             let changelog_times = pkg.changelog_timestamps(rootfs)?;
-            let build_time = build_timestamp(rootfs, &file_list)?
+            let build_time = determine_build_timestamp(rootfs, &file_list)?
                 .unwrap_or(changelog_times.iter().next().map(|t| *t).unwrap_or(now));
             let stability = calculate_stability(&changelog_times, build_time, now);
 
@@ -307,15 +302,16 @@ impl DebPackage {
     /// Reads the state of an installed Debian package from the given control paragraph
     fn from_control(
         stanza: HashMap<String, String>,
-        diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Self> {
+        // diverted conffiles are specifically not supported by dpkg,
+        // see end of https://www.debian.org/doc/debian-policy/ap-pkg-diversions.html
         let conffiles: Vec<Utf8PathBuf> = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
             .map(|path_str| Utf8PathBuf::from(path_str))
-            .collect();
+            .map(|path| canonicalize_file_path(path, canonicalizer))
+            .collect::<Result<Vec<Utf8PathBuf>>>()?;
 
         let metadata = DebMetadata::try_from(stanza)?;
-        let conffiles = resolve_file_list(conffiles, &diversions, &metadata.name, canonicalizer)?;
 
         Ok(Self {
             metadata,
@@ -389,12 +385,10 @@ impl DebPackage {
         canonicalizer: &mut Canonicalizer<'_>
     ) -> Result<Vec<Utf8PathBuf>> {
         if let Some(pkg_file_list) = self.get_pkg_info(canonicalizer.get_root(), DPKG_INFO_LIST_EXT)? {
-            resolve_file_list(
-                read_file_list(pkg_file_list)?,
-                diversions,
-                self.name(),
-                canonicalizer
-            )
+            read_file_list(pkg_file_list)?.into_iter()
+                .map(|path| resolve_diversion(&path, diversions, self.name()).to_owned())
+                .map(|path| canonicalize_file_path(path, canonicalizer))
+                .collect()
         } else {
             if self.has_installed_files() {
                 // if we have reason to believe installed files exist, print a warning
@@ -748,37 +742,42 @@ fn read_diversions(
 
 /// Resolves a list of files to their canonical paths by resolving any diversions on the path (if
 /// any) before canonicalizing away any symbolic links.
-fn resolve_file_list(
-    paths: impl IntoIterator<Item = Utf8PathBuf>,
-    diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
-    pkg_name: &str,
+fn canonicalize_file_path(
+    path: impl AsRef<Utf8Path>,
     canonicalizer: &mut Canonicalizer<'_>,
-) -> Result<Vec<Utf8PathBuf>> {
-    paths.into_iter()
-        .map(|path| {
-            let new_path = if let Some(diversion) = diversions.get(&path) {
-                if let Some(owner) = &diversion.owner && owner == pkg_name {
-                    // If the package owns the diversion, that most likely means it installed a new
-                    // file to the original path, so we use that
-                    &path
-                } else {
-                    // something else diverted this path, return the diverted path
-                    &diversion.to
-                }
-            } else {
-                &path
-            };
+) -> Result<Utf8PathBuf> {
+    let canonical = canonicalizer.canonicalize_parent_path(path.as_ref())
+        .with_context(|| format!("canonicalizing {}", path.as_ref()));
 
-            let canonical = canonicalizer.canonicalize_parent_path(&new_path)
-                .with_context(|| format!("canonicalizing {}", new_path));
+    if let Ok(canonical) = &canonical && canonical != path.as_ref() {
+        tracing::trace!(original = %path.as_ref(), canonical = %canonical, "path canonicalized");
+    }
 
-            if let Ok(canonical) = &canonical && canonical != new_path {
-                tracing::trace!(original = %new_path, canonical = %canonical, "path canonicalized");
-            }
+    canonical
+}
 
-            canonical
-        })
-        .collect()
+/// Resolves a given path against a set of file diversions. If the given path matches a diversion
+/// and the given package name does not own that diversion, the diverted path is returned.
+/// Otherwise, the original input path is returned.
+///
+/// See: man dpkg-divert(1) (https://www.man7.org/linux/man-pages/man1/dpkg-divert.1.html)
+fn resolve_diversion<'a>(
+    path: &'a Utf8Path,
+    diversions: &'a HashMap<Utf8PathBuf, DpkgFileDiversion>,
+    pkg_name: &str,
+) -> &'a Utf8Path {
+    if let Some(diversion) = diversions.get(path) {
+        if let Some(owner) = &diversion.owner && owner == pkg_name {
+            // If the package owns the diversion, that most likely means it installed a new file to
+            // the original path, so use that
+            path
+        } else {
+            // Something else diverted this path, return the diverted path
+            &diversion.to
+        }
+    } else {
+        path
+    }
 }
 
 /// Determine an effective "build timestamp" for a package by its file listing.
@@ -787,11 +786,16 @@ fn resolve_file_list(
 /// single source of truth for this. However, a build timestamp can _usually_ be derived from
 /// the files installed by the package, by finding the most recent timestamp on these files.
 ///
-/// This will return `Ok(None)` if the package is not installed or if it is only associated with
-/// configuration files.
-fn build_timestamp(rootfs: &Dir, pkg_files: &Vec<Utf8PathBuf>) -> Result<Option<u64>> {
-    pkg_files.iter()
+/// This will return `Ok(None)` if none of the provided file paths exist (or an empty list is
+/// provided).
+fn determine_build_timestamp<I, P>(rootfs: &Dir, pkg_files: I) -> Result<Option<u64>>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Utf8Path>,
+{
+    pkg_files.into_iter()
         .filter_map(|path| {
+            let path = path.as_ref().strip_prefix("/").unwrap_or(path.as_ref());
             if rootfs.is_file(path) {
                 Some(
                     rootfs.metadata(path)
@@ -834,11 +838,20 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
     use flate2::read::GzDecoder;
     use tempfile::TempDir;
 
     use super::*;
+
+    fn get_temp_rootfs() -> (TempDir, Dir) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let rootfs = Dir::open_ambient_dir(tempdir.path(), ambient_authority()).unwrap();
+
+        (tempdir, rootfs)
+    }
 
     fn fixture(fixture_name: Option<&str>) -> tar::Archive<GzDecoder<std::fs::File>> {
         let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -854,11 +867,10 @@ mod tests {
     }
 
     fn unpack_fixture(fixture_name: Option<&str>) -> (TempDir, Dir) {
-        let tempdir = tempfile::tempdir().unwrap();
+        let (tempdir, rootfs) = get_temp_rootfs();
         fixture(fixture_name).unpack(tempdir.path()).unwrap();
 
-        let dir = Dir::open_ambient_dir(tempdir.path(), ambient_authority()).unwrap();
-        (tempdir, dir)
+        (tempdir, rootfs)
     }
 
     #[test]
@@ -989,6 +1001,212 @@ mod tests {
             .unwrap();
         let diversions = read_diversions(diversion_file).unwrap();
 
-        assert_eq!(expected_diversions, diversions);
+        assert_eq!(diversions, expected_diversions);
+    }
+
+    #[test]
+    fn resolve_diversion_pkg_diverted() {
+        let diversions = HashMap::from([
+            (
+                Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt.vim-tiny"),
+                    owner: Some(String::from("vim-runtime")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags.vim-tiny"),
+                    owner: Some(String::from("vim-runtime")),
+                },
+            ),
+        ]);
+
+        let resolved = resolve_diversion(
+            Utf8Path::new("/usr/share/doc/vim/vim91/help.txt"),
+            &diversions,
+            "vim-tiny"
+        );
+        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/help.txt.vim-tiny"));
+
+        let resolved = resolve_diversion(
+            Utf8Path::new("/usr/share/doc/vim/vim91/tags"),
+            &diversions,
+            "vim-tiny"
+        );
+        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/tags.vim-tiny"));
+    }
+
+    #[test]
+    fn resolve_diversion_pkg_not_diverted() {
+        let diversions = HashMap::from([
+            (
+                Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt.vim-tiny"),
+                    owner: Some(String::from("vim-runtime")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags.vim-tiny"),
+                    owner: Some(String::from("vim-runtime")),
+                },
+            ),
+        ]);
+
+        let resolved = resolve_diversion(
+            Utf8Path::new("/usr/share/doc/vim/vim91/help.txt"),
+            &diversions,
+            "vim-runtime"
+        );
+        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/help.txt"));
+
+        let resolved = resolve_diversion(
+            Utf8Path::new("/usr/share/doc/vim/vim91/tags"),
+            &diversions,
+            "vim-runtime"
+        );
+        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/tags"));
+    }
+
+    #[test]
+    fn resolve_diversion_local_diversion() {
+        let diversions = HashMap::from([
+            (
+                Utf8PathBuf::from("/usr/sbin/grub-install"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/sbin/grub-install.distrib"),
+                    owner: None,
+                },
+            ),
+        ]);
+
+        let resolved = resolve_diversion(
+            Utf8Path::new("/usr/sbin/grub-install"),
+            &diversions,
+            "grub2-common"
+        );
+        assert_eq!(resolved, Utf8Path::new("/usr/sbin/grub-install.distrib"));
+    }
+
+    #[test]
+    fn resolve_diversion_not_diverted() {
+        let diversions = HashMap::from([
+            (
+                Utf8PathBuf::from("/usr/sbin/grub-install"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/sbin/grub-install.distrib"),
+                    owner: None,
+                },
+            ),
+        ]);
+
+        let resolved = resolve_diversion(
+            Utf8Path::new("/usr/bin/bash"),
+            &diversions,
+            "bash"
+        );
+        assert_eq!(resolved, Utf8Path::new("/usr/bin/bash"));
+    }
+
+    #[test]
+    fn determine_build_timestamp_none_for_empty_package() {
+        let (_tmp, rootfs) = get_temp_rootfs();
+
+        let build_timestamp = determine_build_timestamp(&rootfs, &Vec::<Utf8PathBuf>::new());
+        assert!(build_timestamp.is_ok());
+        assert_eq!(build_timestamp.unwrap(), None);
+    }
+
+    #[test]
+    fn determine_build_timestamp_none_for_missing_files() {
+        let (_tmp, rootfs) = get_temp_rootfs();
+
+        let build_timestamp = determine_build_timestamp(
+            &rootfs,
+            [
+                "/usr/bin/chunkah",
+                "/usr/lib/chunkah/test.file",
+                "/usr/share/doc/chunkah/changelog.Debian.gz",
+            ].iter().map(Utf8Path::new),
+        );
+        assert!(build_timestamp.is_ok());
+        assert_eq!(build_timestamp.unwrap(), None);
+    }
+
+    #[test]
+    fn determine_build_timestamp_returns_timestamp_of_newest_file() {
+        let (_tmp, rootfs) = get_temp_rootfs();
+
+        let paths: Vec<Utf8PathBuf> = [
+            "/usr/bin/chunkah",
+            "/usr/lib/chunkah/test.file",
+            "/usr/share/doc/chunkah/changelog.Debian.gz",
+        ].iter().map(Utf8PathBuf::from).collect();
+
+        let file_mod_time_delta = Duration::from_hours(168); // 1 week
+        let mut cur_modification_time = SystemTime::now() - file_mod_time_delta;
+        let newest_modification_time = cur_modification_time
+            .duration_since(SystemTime::UNIX_EPOCH).unwrap()
+            .as_secs();
+
+        for path in paths.iter() {
+            let path = path.strip_prefix("/").unwrap_or(path);
+            rootfs.create_dir_all(path.parent().unwrap()).unwrap();
+            rootfs.create(path).unwrap().into_std().set_modified(cur_modification_time).unwrap();
+            cur_modification_time -= file_mod_time_delta;
+        }
+
+        let build_timestamp = determine_build_timestamp(&rootfs, &paths);
+        assert!(build_timestamp.is_ok());
+        assert_eq!(build_timestamp.unwrap(), Some(newest_modification_time));
+    }
+
+    #[test]
+    fn determine_build_timestamp_returns_timestamp_of_newest_existing_file() {
+        let (_tmp, rootfs) = get_temp_rootfs();
+
+        let paths: Vec<Utf8PathBuf> = [
+            "/usr/bin/chunkah",
+            "/usr/lib/chunkah/test.file",
+            "/usr/share/doc/chunkah/changelog.Debian.gz",
+        ].iter().map(Utf8PathBuf::from).collect();
+
+        let file_mod_time_delta = Duration::from_hours(168); // 1 week
+        let mut cur_modification_time = SystemTime::now() - file_mod_time_delta;
+        let newest_modification_time = (cur_modification_time - file_mod_time_delta)
+            .duration_since(SystemTime::UNIX_EPOCH).unwrap()
+            .as_secs();
+
+        for path in paths.iter() {
+            // don't create usr/bin/chunkah
+            if path.extension().is_some() {
+                let path = path.strip_prefix("/").unwrap_or(path);
+                rootfs.create_dir_all(path.parent().unwrap()).unwrap();
+                rootfs.create(path).unwrap().into_std().set_modified(cur_modification_time).unwrap();
+            }
+            cur_modification_time -= file_mod_time_delta;
+        }
+
+        let build_timestamp = determine_build_timestamp(&rootfs, &paths);
+        assert!(build_timestamp.is_ok());
+        assert_eq!(build_timestamp.unwrap(), Some(newest_modification_time));
+    }
+
+    #[test]
+    fn test_compute_md5() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+
+        rootfs.write("hello.txt", "hello world\n").unwrap();
+        let digest = compute_md5(&rootfs, Utf8Path::new("/hello.txt")).unwrap();
+        assert_eq!(digest, "6f5902ac237024bdd0c176cb93063dc4");
+
+        rootfs.write("empty", "").unwrap();
+        let digest = compute_md5(&rootfs, Utf8Path::new("/empty")).unwrap();
+        assert_eq!(digest, EMPTY_FILE_MD5SUM);
     }
 }
