@@ -10,7 +10,7 @@ use cap_std_ext::cap_std::{
     fs::{Dir, File},
     time::SystemClock,
 };
-use debian_changelog::ChangeLog;
+use debian_changelog::{ChangeLog, ParseError};
 use flate2::read::GzDecoder;
 use openssl::hash::{Hasher, MessageDigest};
 use indexmap::IndexMap;
@@ -50,11 +50,13 @@ const DPKG_INFO_LIST_EXT: &str = "list";
 /// File extension for package file checksums
 const DPKG_INFO_CHECKSUMS_EXT: &str = "md5sums";
 
-/// Standard name for Debian changelogs
-const DPKG_CHANGELOG_FILENAME: &str = "changelog.Debian.gz";
-
-/// Alternate names for files that _might_ be Debian changelogs
-const DPKG_CHANGELOG_ALT_FILENAMES: &[&str] = &[ "changelog.gz", "NEWS.gz" ];
+/// Priority-sorted list of possible filenames for Debian-formatted package changelogs
+const DPKG_CHANGELOG_FILENAMES: &[&str] = &[
+    "changelog.Debian.gz",
+    "NEWS.Debian.gz",
+    "changelog.gz",
+    "NEWS.gz"
+];
 
 /// MD5 checksum of an empty/null file
 const EMPTY_FILE_MD5SUM: &str = "d41d8cd98f00b204e9800998ecf8427e";
@@ -418,66 +420,37 @@ impl DebPackage {
             return Ok(Vec::new());
         }
 
-        let changelog: Option<ChangeLog> = {
-            let changelog_path = pkg_dir.join(DPKG_CHANGELOG_FILENAME);
+        for changelog_filename in DPKG_CHANGELOG_FILENAMES {
+            let changelog_path = pkg_dir.join(changelog_filename);
 
-            if rootfs.is_file(&changelog_path) {
-                let mut changelog_file = GzDecoder::new(rootfs.open(changelog_path)?);
-                let mut changelog_contents = String::new();
-                changelog_file.read_to_string(&mut changelog_contents)?;
-
-                // This changelog can be assumed to be in Debian format. If there is a parsing
-                // error, do not fall back to alternate changelogs.
-                Some(changelog_contents.parse()?)
-            } else {
-                let mut changelog = None;
-
-                for alt_fname in DPKG_CHANGELOG_ALT_FILENAMES {
-                    let changelog_path = pkg_dir.join(alt_fname);
-
-                    if rootfs.is_file(&changelog_path) {
-                        let mut changelog_file = GzDecoder::new(rootfs.open(&changelog_path)?);
-                        let mut changelog_contents = String::new();
-
-                        changelog_file.read_to_string(&mut changelog_contents)?;
-
-                        // These changelogs may be from upstream of the Debian package and thus may
-                        // not match the Debian changelog format. This is not an error condition,
-                        // if it fails to parse just note it and move on
-                        if let Ok(parsed) = changelog_contents.parse() {
-                            changelog = Some(parsed);
-                            break;
-                        } else {
-                            tracing::info!(
-                                package = self.name(),
-                                changelog = changelog_path.as_str(),
-                                "Changelog does not appear to be in Debian format, ignoring",
-                            );
-                        }
-                    }
-                }
-
-                changelog
+            if !rootfs.is_file(&changelog_path) {
+                continue;
             }
-        };
 
-        if let Some(changelog) = changelog {
-            let mut timestamps: Vec<u64> = changelog.iter()
-                .filter_map(|entry| entry.datetime())
-                .map(|datetime| datetime.timestamp().try_into().unwrap_or(0u64))
-                .collect();
+            match read_changelog_timestamps(GzDecoder::new(rootfs.open(&changelog_path)?)) {
+                Ok(timestamps) => return Ok(timestamps),
+                Err(e) => {
+                    // always error if the changelog uses a Debian filename; there is no reason
+                    // these should be unparseable
+                    if changelog_path.file_name().map(
+                        |name| name.contains("Debian")
+                    ).unwrap_or(false) {
+                        return Err(e);
+                    }
 
-            // This list _should_ already be sorted, but the spec makes no guarantees.
-            // Pass it through a reverse-order sort to be sure -- in most cases, this will not
-            // modify the list; as of this writing slice::sort_by has an asymptotic that is no worse
-            // than checking if the list is sorted beforehand
-            timestamps.sort_by(|a, b| b.cmp(a));
-
-            Ok(timestamps)
-        } else {
-            tracing::warn!(package = self.name(), "Could not find changelog");
-            Ok(Vec::new())
+                    // if this file might not be a Debian-format changelog, then ignore parsing
+                    // errors, and just continue on to the next changelog candidate
+                    if e.chain().filter_map(
+                        |cause| cause.downcast_ref::<ParseError>()
+                    ).next().is_none() {
+                        return Err(e);
+                    }
+                },
+            }
         }
+
+        tracing::warn!(package = self.name(), "Could not find changelog");
+        Ok(Vec::new())
     }
 
     /// Returns a list of file hashes that do not correspond to a known (non-empty) file on the
@@ -779,6 +752,27 @@ fn resolve_diversion<'a>(
     } else {
         path
     }
+}
+
+/// Returns a list of UNIX timestamps for every entry in the given Debian changelog file, sorted in
+/// reverse chronological order.
+fn read_changelog_timestamps(mut changelog_file: impl Read) -> Result<Vec<u64>> {
+    let mut changelog = String::new();
+    changelog_file.read_to_string(&mut changelog)?;
+
+    let changelog: ChangeLog = changelog.parse()?;
+    let mut timestamps: Vec<u64> = changelog.iter()
+        .filter_map(|entry| entry.datetime())
+        .map(|datetime| datetime.timestamp().try_into().unwrap_or(0u64))
+        .collect();
+
+    // This list _should_ already be sorted, but the spec makes no guarantees.
+    // Pass it through a reverse-order sort to be sure -- in most cases, this will not modify the
+    // list; as of this writing slice::sort_by has an asymptotic that is no worse than checking if
+    // the list is sorted beforehand.
+    timestamps.sort_by(|a, b| b.cmp(a));
+
+    Ok(timestamps)
 }
 
 /// Determine an effective "build timestamp" for a package by its file listing.
