@@ -839,6 +839,7 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::time::{Duration, SystemTime};
 
     use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
@@ -1080,6 +1081,154 @@ mod tests {
                 conffile.as_str(),
             );
         }
+    }
+
+    #[test]
+    fn test_read_missing_file_list() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        let file_map = FileMap::new();
+        let mut canonicalizer = Canonicalizer::new(&rootfs, &file_map);
+        rootfs.create_dir_all("var/lib/dpkg/info").unwrap();
+
+        let pkg = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata {
+                name: String::from("chunkah"),
+                architecture: Some(String::from("amd64")),
+                source: None,
+                status: DebStatus::Installed,
+            },
+        };
+
+        assert!(pkg.get_file_list(&HashMap::new(), &mut canonicalizer).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_read_file_list() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        let mut fixture_archive = fixture(None);
+
+        let vim_tiny_list_path = Utf8Path::new("var/lib/dpkg/info/vim-tiny.list");
+        let mut vim_tiny_list = get_fixture_file(&mut fixture_archive, vim_tiny_list_path);
+
+        // extract just a single file list from the archive
+        rootfs.create_dir_all(vim_tiny_list_path.parent().unwrap()).unwrap();
+        io::copy(&mut vim_tiny_list, &mut rootfs.create(vim_tiny_list_path).unwrap()).unwrap();
+
+        // populate rootfs
+        let files = vec![
+            "/etc/vim/vimrc.tiny",
+            "/usr/bin/vim.tiny",
+            "/usr/share/bug/vim-tiny/presubj",
+            "/usr/share/bug/vim-tiny/script",
+            "/usr/share/doc/vim-tiny/changelog.Debian.gz",
+            "/usr/share/doc/vim-tiny/changelog.gz",
+            "/usr/share/doc/vim-tiny/copyright",
+            "/usr/share/lintian/overrides/vim-tiny",
+            "/usr/share/vim/vim91/doc/README.Debian",
+            "/usr/share/vim/vim91/doc/help.txt",
+            "/usr/share/vim/vim91/doc/tags",
+        ];
+        let mut file_map = FileMap::new();
+        let mut canonicalizer = populate_test_rootfs(
+            &rootfs,
+            &mut file_map,
+            files.as_slice());
+
+        let vim_tiny = DebPackage {
+            conffiles: HashMap::from([
+                (
+                    Utf8PathBuf::from("/etc/vim/vimrc.tiny"),
+                    String::from("2eef1685cce57398be3763940dbced84")
+                ),
+            ]),
+            metadata: DebMetadata {
+                name: String::from("vim-tiny"),
+                architecture: Some(String::from("amd64")),
+                source: Some(String::from("vim")),
+                status: DebStatus::Installed,
+            },
+        };
+
+        assert_eq!(
+            vim_tiny.get_file_list(&HashMap::new(), &mut canonicalizer).unwrap(),
+            file_map.keys()
+                .filter(|path| !vim_tiny.conffiles.contains_key(path.as_path()))
+                .map(Utf8PathBuf::clone)
+                .collect::<Vec<Utf8PathBuf>>()
+        );
+    }
+
+    #[test]
+    fn test_read_file_list_with_diversions() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        let mut fixture_archive = fixture(None);
+
+        let vim_tiny_list_path = Utf8Path::new("var/lib/dpkg/info/vim-tiny.list");
+        let mut vim_tiny_list = get_fixture_file(&mut fixture_archive, vim_tiny_list_path);
+
+        // extract just a single file list from the archive
+        rootfs.create_dir_all(vim_tiny_list_path.parent().unwrap()).unwrap();
+        io::copy(&mut vim_tiny_list, &mut rootfs.create(vim_tiny_list_path).unwrap()).unwrap();
+
+        // populate rootfs
+        let files = vec![
+            "/etc/vim/vimrc.tiny",
+            "/usr/bin/vim.tiny",
+            "/usr/share/bug/vim-tiny/presubj",
+            "/usr/share/bug/vim-tiny/script",
+            "/usr/share/doc/vim-tiny/changelog.Debian.gz",
+            "/usr/share/doc/vim-tiny/changelog.gz",
+            "/usr/share/doc/vim-tiny/copyright",
+            "/usr/share/lintian/overrides/vim-tiny",
+            "/usr/share/vim/vim91/doc/README.Debian",
+            "/usr/share/vim/vim91/doc/help.txt.vim-tiny",
+            "/usr/share/vim/vim91/doc/tags.vim-tiny",
+        ];
+        let mut file_map = FileMap::new();
+        let mut canonicalizer = populate_test_rootfs(
+            &rootfs,
+            &mut file_map,
+            files.as_slice());
+
+        let vim_tiny = DebPackage {
+            conffiles: HashMap::from([
+                (
+                    Utf8PathBuf::from("/etc/vim/vimrc.tiny"),
+                    String::from("2eef1685cce57398be3763940dbced84")
+                ),
+            ]),
+            metadata: DebMetadata {
+                name: String::from("vim-tiny"),
+                architecture: Some(String::from("amd64")),
+                source: Some(String::from("vim")),
+                status: DebStatus::Installed,
+            },
+        };
+        let diversions = HashMap::from([
+            (
+                Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-tiny"),
+                    owner: Some(String::from("vim-runtime")),
+                },
+            ),
+            (
+                Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
+                DpkgFileDiversion {
+                    to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-tiny"),
+                    owner: Some(String::from("vim-runtime")),
+                },
+            ),
+        ]);
+
+        assert_eq!(
+            vim_tiny.get_file_list(&diversions, &mut canonicalizer).unwrap(),
+            file_map.keys()
+                .filter(|path| !vim_tiny.conffiles.contains_key(path.as_path()))
+                .map(Utf8PathBuf::clone)
+                .collect::<Vec<Utf8PathBuf>>()
+        );
     }
 
     #[test]
