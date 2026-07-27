@@ -1209,68 +1209,68 @@ mod tests {
     fn resolve_diversion_pkg_diverted() {
         let diversions = HashMap::from([
             (
-                Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt"),
+                Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
                 DpkgFileDiversion {
-                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt.vim-tiny"),
+                    to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-tiny"),
                     owner: Some(String::from("vim-runtime")),
                 },
             ),
             (
-                Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags"),
+                Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
                 DpkgFileDiversion {
-                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags.vim-tiny"),
+                    to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-tiny"),
                     owner: Some(String::from("vim-runtime")),
                 },
             ),
         ]);
 
         let resolved = resolve_diversion(
-            Utf8Path::new("/usr/share/doc/vim/vim91/help.txt"),
+            Utf8Path::new("/usr/share/vim/vim91/doc/help.txt"),
             &diversions,
             "vim-tiny"
         );
-        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/help.txt.vim-tiny"));
+        assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/help.txt.vim-tiny"));
 
         let resolved = resolve_diversion(
-            Utf8Path::new("/usr/share/doc/vim/vim91/tags"),
+            Utf8Path::new("/usr/share/vim/vim91/doc/tags"),
             &diversions,
             "vim-tiny"
         );
-        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/tags.vim-tiny"));
+        assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/tags.vim-tiny"));
     }
 
     #[test]
     fn resolve_diversion_pkg_not_diverted() {
         let diversions = HashMap::from([
             (
-                Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt"),
+                Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
                 DpkgFileDiversion {
-                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/help.txt.vim-tiny"),
+                    to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-tiny"),
                     owner: Some(String::from("vim-runtime")),
                 },
             ),
             (
-                Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags"),
+                Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
                 DpkgFileDiversion {
-                    to: Utf8PathBuf::from("/usr/share/doc/vim/vim91/tags.vim-tiny"),
+                    to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-tiny"),
                     owner: Some(String::from("vim-runtime")),
                 },
             ),
         ]);
 
         let resolved = resolve_diversion(
-            Utf8Path::new("/usr/share/doc/vim/vim91/help.txt"),
+            Utf8Path::new("/usr/share/vim/vim91/doc/help.txt"),
             &diversions,
             "vim-runtime"
         );
-        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/help.txt"));
+        assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/help.txt"));
 
         let resolved = resolve_diversion(
-            Utf8Path::new("/usr/share/doc/vim/vim91/tags"),
+            Utf8Path::new("/usr/share/vim/vim91/doc/tags"),
             &diversions,
             "vim-runtime"
         );
-        assert_eq!(resolved, Utf8Path::new("/usr/share/doc/vim/vim91/tags"));
+        assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/tags"));
     }
 
     #[test]
