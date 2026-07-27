@@ -131,8 +131,8 @@ struct DebPackage {
     /// The package's control metadata
     metadata: DebMetadata,
 
-    /// The list of configuration files installed/managed by the package
-    conffiles: Vec<(Utf8PathBuf, String)>,
+    /// The set of configuration files installed/managed by the package
+    conffiles: HashMap<Utf8PathBuf, String>,
 }
 
 impl DpkgRepo {
@@ -304,13 +304,13 @@ impl DebPackage {
     ) -> Result<Self> {
         // diverted conffiles are specifically not supported by dpkg,
         // see end of https://www.debian.org/doc/debian-policy/ap-pkg-diversions.html
-        let conffiles: Vec<(Utf8PathBuf, String)> = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
+        let conffiles = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
             .filter_map(|conffile| conffile.split_once(" ")) // ignore conffiles without checksums
             .map(|(path_str, checksum)| canonicalize_file_path(
                 Utf8Path::new(&path_str),
                 canonicalizer
             ).map(|path| (path, checksum.to_owned())))
-            .collect::<Result<Vec<(Utf8PathBuf, String)>>>()?;
+            .collect::<Result<HashMap<Utf8PathBuf, String>>>()?;
 
         let metadata = DebMetadata::try_from(stanza)?;
 
@@ -386,9 +386,13 @@ impl DebPackage {
         canonicalizer: &mut Canonicalizer<'_>
     ) -> Result<Vec<Utf8PathBuf>> {
         if let Some(pkg_file_list) = self.get_pkg_info(canonicalizer.get_root(), DPKG_INFO_LIST_EXT)? {
+            // exclude conffiles for the file listing, they are handled by a separate mechanism
             read_file_list(pkg_file_list)?.into_iter()
-                .map(|path| resolve_diversion(&path, diversions, self.name()).to_owned())
-                .map(|path| canonicalize_file_path(path, canonicalizer))
+                .filter(|path| !self.conffiles.contains_key(path.as_path()))
+                .map(|path| canonicalize_file_path(
+                    resolve_diversion(&path, diversions, self.name()),
+                    canonicalizer
+                ))
                 .collect()
         } else {
             if self.has_installed_files() {
@@ -764,7 +768,7 @@ fn resolve_diversion<'a>(
     pkg_name: &str,
 ) -> &'a Utf8Path {
     if let Some(diversion) = diversions.get(path) {
-        if let Some(owner) = &diversion.owner && owner == pkg_name {
+        if diversion.owner.as_ref().map(|s| s.as_str()) == Some(pkg_name) {
             // If the package owns the diversion, that most likely means it installed a new file to
             // the original path, so use that
             path
