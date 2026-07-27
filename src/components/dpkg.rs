@@ -681,7 +681,11 @@ impl TryFrom<HashMap<String, String>> for DebMetadata {
         }
 
         // Some packages lack the Source field, this is not an error condition
-        metadata.source = pp.remove(DPKG_FIELD_PKG_SOURCE);
+        metadata.source = pp.get(DPKG_FIELD_PKG_SOURCE)
+            .map(|source| {
+                source.split_ascii_whitespace().next().map(str::to_owned)
+            }) // strip away version information
+            .flatten();
 
         Ok(metadata)
     }
