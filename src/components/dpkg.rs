@@ -394,8 +394,6 @@ impl DebPackage {
             if self.has_installed_files() {
                 // if we have reason to believe installed files exist, print a warning
                 tracing::warn!(package = self.name(), "Could not find file list for package, ignoring");
-            } else {
-                tracing::info!(package = self.name(), "File list for unpurged package not found");
             }
             Ok(Vec::new())
         }
