@@ -73,13 +73,6 @@ pub struct DpkgRepo {
     /// from _different_ packages).
     path_to_components: HashMap<Utf8PathBuf, Vec<ComponentId>>,
 
-    /// Mapping from configuration file path to list of ComponentId
-    ///
-    /// This is kept separate from directly installed files, as config files are more likely to be
-    /// altered by end users, and may not have the same stability properties as the component that
-    /// installed them.
-    config_to_components: HashMap<Utf8PathBuf, Vec<ComponentId>>,
-
     /// MD5 digest index for files orphaned from dpkg (path in /var/lib/dpkg/info/* but not on
     /// rootfs). Maps hex digest to ComponentId.
     orphan_digest_index: HashMap<String, ComponentId>,
@@ -134,7 +127,7 @@ struct DebPackage {
     metadata: DebMetadata,
 
     /// The list of configuration files installed/managed by the package
-    conffiles: Vec<Utf8PathBuf>,
+    conffiles: Vec<(Utf8PathBuf, String)>,
 }
 
 impl DpkgRepo {
@@ -187,7 +180,6 @@ impl DpkgRepo {
     ) -> Result<Self> {
         let mut components: IndexMap<String, (u64, f64)> = IndexMap::new();
         let mut path_to_components: HashMap<Utf8PathBuf, Vec<ComponentId>> = HashMap::new();
-        let mut config_to_components: HashMap<Utf8PathBuf, Vec<ComponentId>> = HashMap::new();
         let mut orphan_digest_to_components: HashMap<String, Vec<ComponentId>> = HashMap::new();
 
         let rootfs = canonicalizer.get_root();
@@ -262,9 +254,11 @@ impl DpkgRepo {
             }
 
             // Collect configuration file paths
-            if !pkg.conffiles.is_empty() {
-                for path in pkg.conffiles.into_iter() {
-                    config_to_components.entry(path).or_default().push(component_id);
+            for (path, checksum) in pkg.conffiles.into_iter() {
+                // only associate a config file with a package if its contents are exactly as
+                // shipped by the package
+                if compute_md5(canonicalizer.get_root(), &path)? == checksum {
+                    path_to_components.entry(path).or_default().push(component_id);
                 }
             }
         }
@@ -292,7 +286,6 @@ impl DpkgRepo {
         Ok(Self {
             components,
             path_to_components,
-            config_to_components,
             orphan_digest_index,
         })
     }
@@ -306,10 +299,13 @@ impl DebPackage {
     ) -> Result<Self> {
         // diverted conffiles are specifically not supported by dpkg,
         // see end of https://www.debian.org/doc/debian-policy/ap-pkg-diversions.html
-        let conffiles: Vec<Utf8PathBuf> = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
-            .map(|path_str| Utf8PathBuf::from(path_str))
-            .map(|path| canonicalize_file_path(path, canonicalizer))
-            .collect::<Result<Vec<Utf8PathBuf>>>()?;
+        let conffiles: Vec<(Utf8PathBuf, String)> = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
+            .filter_map(|conffile| conffile.split_once(" ")) // ignore conffiles without checksums
+            .map(|(path_str, checksum)| canonicalize_file_path(
+                Utf8Path::new(&path_str),
+                canonicalizer
+            ).map(|path| (path, checksum.to_owned())))
+            .collect::<Result<Vec<(Utf8PathBuf, String)>>>()?;
 
         let metadata = DebMetadata::try_from(stanza)?;
 
@@ -545,17 +541,11 @@ impl ComponentsRepo for DpkgRepo {
         path: &Utf8Path,
         file_info: &super::FileInfo
     ) -> Result<Vec<ComponentId>> {
-        // Start with any components that claim this as a configuration path
-        let mut weak_claims = self.config_to_components
-            .get(path)
-            .map(|entries| entries.clone())
-            .unwrap_or_default();
-
         // We can only match by digest if
         // a) there are digests to match against, and
         // b) the path is a regular file
         if self.orphan_digest_index.is_empty() || file_info.file_type != super::FileType::File {
-            return Ok(weak_claims)
+            return Ok(Vec::new());
         }
 
         let digest = compute_md5(rootfs, path)
@@ -567,10 +557,10 @@ impl ComponentsRepo for DpkgRepo {
                 component = self.components.get_index(id.0).unwrap().0,
                 "reclaimed by digest"
             );
-            weak_claims.push(*id);
+            Ok(vec![ *id ])
+        } else {
+            Ok(Vec::new())
         }
-
-        Ok(weak_claims)
     }
 
     fn component_info(&self, id: ComponentId) -> ComponentInfo<'_> {
