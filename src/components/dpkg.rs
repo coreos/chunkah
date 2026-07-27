@@ -78,6 +78,18 @@ pub struct DpkgRepo {
     orphan_digest_index: HashMap<String, ComponentId>,
 }
 
+/// Indicates the target of an installed file diversion, and what package (if any) is responsible
+/// for the diversion.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DpkgFileDiversion {
+    /// The path to where the file was diverted
+    to: Utf8PathBuf,
+
+    /// The package that applied the diversion, or `None` if the diversion was local/manual
+    owner: Option<String>,
+}
+
+
 /// Helper Iterator for parsing control files.
 struct DebControlIterator<I>(I);
 
@@ -96,6 +108,7 @@ enum DebStatus {
     Installed,
 }
 
+/// Relevant metadata for a Debian package.
 #[derive(Debug, Default)]
 struct DebMetadata {
     /// Name of the package.
@@ -112,15 +125,7 @@ struct DebMetadata {
     status: DebStatus,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct DpkgFileDiversion {
-    /// The path to where the file was diverted
-    to: Utf8PathBuf,
-
-    /// The package that applied the diversion, or `None` if the diversion was local/manual
-    owner: Option<String>,
-}
-
+/// Represents a Debian package's installation state.
 #[derive(Debug, Default)]
 struct DebPackage {
     /// The package's control metadata
