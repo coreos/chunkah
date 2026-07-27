@@ -886,6 +886,57 @@ mod tests {
         }).next().unwrap().unwrap()
     }
 
+    fn populate_test_rootfs<'a, P: AsRef<Utf8Path>, I: IntoIterator<Item = P>>(
+        rootfs: &'a Dir,
+        file_map: &'a mut FileMap,
+        paths: I,
+    ) -> Canonicalizer<'a> {
+        // add rootfs to file map
+        file_map.insert(
+            Utf8PathBuf::from("/"),
+            FileInfo::from_metadata(
+                &rootfs.dir_metadata().unwrap(),
+                FileType::Directory,
+                Vec::new()
+            )
+        );
+
+        for path in paths.into_iter() {
+            let path = path.as_ref().strip_prefix("/").unwrap_or(path.as_ref());
+
+            if let Some(parent) = path.parent() {
+                rootfs.create_dir_all(parent).unwrap();
+
+                for ancestor in parent.ancestors() {
+                    if ancestor.as_str().is_empty() {
+                        continue
+                    }
+
+                    file_map.insert(
+                        Utf8Path::new("/").join(ancestor),
+                        FileInfo::from_metadata(
+                            &rootfs.open_dir(ancestor).unwrap().dir_metadata().unwrap(),
+                            FileType::Directory,
+                            Vec::new()
+                        )
+                    );
+                }
+            }
+            let f = rootfs.create(path).unwrap();
+
+            file_map.insert(
+                Utf8Path::new("/").join(path),
+                FileInfo::from_metadata(
+                    &f.metadata().unwrap(),
+                    FileType::File,
+                    Vec::new()
+                )
+            );
+        }
+
+        Canonicalizer::new(rootfs, file_map)
+    }
+
     #[test]
     fn test_read_dpkg_status() {
         let mut fixture_archive = fixture(None);
@@ -981,28 +1032,16 @@ mod tests {
         let mut file_map = FileMap::new();
 
         // make sure the config file paths actually exist in rootfs
-        for path in [
-            Utf8Path::new("etc/cron.d/.placeholder"),
-            Utf8Path::new("etc/cron.daily/.placeholder"),
-            Utf8Path::new("etc/cron.hourly/.placeholder"),
-            Utf8Path::new("etc/cron.monthly/.placeholder"),
-            Utf8Path::new("etc/cron.weekly/.placeholder"),
-            Utf8Path::new("etc/cron.yearly/.placeholder"),
-            Utf8Path::new("etc/crontab"),
-        ] {
-            rootfs.create_dir_all(path.parent().unwrap()).unwrap();
-            let conffile = rootfs.create(path).unwrap();
-
-            file_map.insert(
-                Utf8Path::new("/").join(path),
-                FileInfo::from_metadata(
-                    &conffile.metadata().unwrap(),
-                    FileType::File,
-                    Vec::new(),
-                )
-            );
-        }
-        let mut canonicalizer = Canonicalizer::new(&rootfs, &file_map);
+        let expected_conffiles = HashSet::from([
+            Utf8Path::new("/etc/cron.d/.placeholder"),
+            Utf8Path::new("/etc/cron.daily/.placeholder"),
+            Utf8Path::new("/etc/cron.hourly/.placeholder"),
+            Utf8Path::new("/etc/cron.monthly/.placeholder"),
+            Utf8Path::new("/etc/cron.weekly/.placeholder"),
+            Utf8Path::new("/etc/cron.yearly/.placeholder"),
+            Utf8Path::new("/etc/crontab"),
+        ]);
+        let mut canonicalizer = populate_test_rootfs(&rootfs, &mut file_map, &expected_conffiles);
 
         let mut fixture_archive = fixture(None);
         let cron_daemon_common = DebControlIterator(
@@ -1023,9 +1062,13 @@ mod tests {
         assert_eq!(pkg.status(), DebStatus::Installed);
 
         // test conffiles
-        assert_eq!(pkg.conffiles.len(), file_map.len());
+        assert_eq!(pkg.conffiles.len(), expected_conffiles.len());
         for (conffile, checksum) in pkg.conffiles.iter() {
-            assert!(file_map.contains_key(conffile.as_path()));
+            assert!(
+                expected_conffiles.contains(&conffile.as_path()),
+                "Conffile {} unexpected",
+                conffile,
+            );
             assert_eq!(
                 checksum.as_str(),
                 if conffile.file_name() == Some(".placeholder") {
