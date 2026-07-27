@@ -842,6 +842,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use super::super::{FileInfo, FileType};
 
     fn get_temp_rootfs() -> (TempDir, Dir) {
         let tempdir = tempfile::tempdir().unwrap();
@@ -868,6 +869,170 @@ mod tests {
         fixture(fixture_name).unpack(tempdir.path()).unwrap();
 
         (tempdir, rootfs)
+    }
+
+    fn get_fixture_file<'a>(
+        fixture_archive: &'a mut tar::Archive<GzDecoder<std::fs::File>>,
+        path: impl AsRef<Path>,
+    ) -> impl Read + 'a {
+        fixture_archive.entries().unwrap().filter(|res| if let Ok(entry) = res {
+            entry.path().unwrap() == path.as_ref()
+        } else {
+            true
+        }).next().unwrap().unwrap()
+    }
+
+    #[test]
+    fn test_read_dpkg_status() {
+        let mut fixture_archive = fixture(None);
+        let mut pkgs = DebControlIterator(BufReader::new(get_fixture_file(
+            &mut fixture_archive,
+            "var/lib/dpkg/status"
+        )).lines());
+
+        // check the first two packages in the status file
+        let parsed_pkg = pkgs.next().unwrap().unwrap();
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_NAME], "adduser");
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_ARCH], "all");
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_STATUS], "install ok installed");
+        assert_eq!(parsed_pkg["Multi-Arch"], "foreign");
+        assert_eq!(parsed_pkg["Section"], "admin");
+        assert_eq!(parsed_pkg["Priority"], "important");
+
+        let parsed_pkg = pkgs.next().unwrap().unwrap();
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_NAME], "apt");
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_ARCH], "amd64");
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_STATUS], "install ok installed");
+        assert_eq!(parsed_pkg["Section"], "admin");
+        assert_eq!(parsed_pkg["Priority"], "required");
+        assert_eq!(parsed_pkg["Recommends"], "ca-certificates");
+        assert!(!parsed_pkg.contains_key("Multi-Arch"));
+
+        // check the last package in the status file
+        let parsed_pkg = pkgs.last().unwrap().unwrap();
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_NAME], "zlib1g");
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_ARCH], "amd64");
+        assert!(parsed_pkg[DPKG_FIELD_PKG_SOURCE].starts_with("zlib"));
+        assert_eq!(parsed_pkg[DPKG_FIELD_PKG_STATUS], "install ok installed");
+        assert_eq!(parsed_pkg["Multi-Arch"], "same");
+        assert_eq!(parsed_pkg["Section"], "libs");
+        assert_eq!(parsed_pkg["Priority"], "optional");
+    }
+
+    #[test]
+    fn test_parse_deb_metadata() {
+        let mut fixture_archive = fixture(None);
+        let mut pkgs = DebControlIterator(BufReader::new(get_fixture_file(
+            &mut fixture_archive,
+            "var/lib/dpkg/status"
+        )).lines());
+
+        let metadata = DebMetadata::try_from(pkgs.next().unwrap().unwrap()).unwrap();
+        assert_eq!(metadata.name, "adduser");
+        assert!(metadata.architecture.is_none());
+        assert!(metadata.source.is_none());
+        assert_eq!(metadata.status, DebStatus::Installed);
+
+        let metadata = DebMetadata::try_from(pkgs.last().unwrap().unwrap()).unwrap();
+        assert_eq!(metadata.name, "zlib1g");
+        assert_eq!(metadata.architecture, Some(String::from("amd64")));
+        assert_eq!(metadata.source, Some(String::from("zlib")));
+        assert_eq!(metadata.status, DebStatus::Installed);
+    }
+
+    #[test]
+    fn test_parse_deb_metadata_missing_name() {
+        let metadata = DebMetadata::try_from(HashMap::new());
+
+        assert!(metadata.is_err());
+        assert_eq!(metadata.unwrap_err().to_string(), "Database entry missing package name");
+    }
+
+    #[test]
+    fn test_parse_deb_metadata_missing_arch() {
+        let metadata = DebMetadata::try_from(HashMap::from([
+            (String::from(DPKG_FIELD_PKG_NAME), String::from("chunkah")),
+        ]));
+
+        assert!(metadata.is_err());
+        assert_eq!(metadata.unwrap_err().to_string(), "Package chunkah missing architecture field");
+    }
+
+    #[test]
+    fn test_parse_deb_metadata_missing_status() {
+        let metadata = DebMetadata::try_from(HashMap::from([
+            (String::from(DPKG_FIELD_PKG_NAME), String::from("chunkah")),
+            (String::from(DPKG_FIELD_PKG_ARCH), String::from("amd64")),
+        ]));
+
+        assert!(metadata.is_err());
+        assert_eq!(metadata.unwrap_err().to_string(), "Package chunkah missing status field");
+    }
+
+    #[test]
+    fn test_deb_package_from_control() {
+        const CRON_PLACEHOLDER_CHECKSUM: &str = "e5e12910bf011222160404d7bdb824f2";
+        const CRONTAB_CHECKSUM: &str = "e34d8e317f0057ea65f179d5b35d699c";
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        let mut file_map = FileMap::new();
+
+        // make sure the config file paths actually exist in rootfs
+        for path in [
+            Utf8Path::new("etc/cron.d/.placeholder"),
+            Utf8Path::new("etc/cron.daily/.placeholder"),
+            Utf8Path::new("etc/cron.hourly/.placeholder"),
+            Utf8Path::new("etc/cron.monthly/.placeholder"),
+            Utf8Path::new("etc/cron.weekly/.placeholder"),
+            Utf8Path::new("etc/cron.yearly/.placeholder"),
+            Utf8Path::new("etc/crontab"),
+        ] {
+            rootfs.create_dir_all(path.parent().unwrap()).unwrap();
+            let conffile = rootfs.create(path).unwrap();
+
+            file_map.insert(
+                Utf8Path::new("/").join(path),
+                FileInfo::from_metadata(
+                    &conffile.metadata().unwrap(),
+                    FileType::File,
+                    Vec::new(),
+                )
+            );
+        }
+        let mut canonicalizer = Canonicalizer::new(&rootfs, &file_map);
+
+        let mut fixture_archive = fixture(None);
+        let cron_daemon_common = DebControlIterator(
+            BufReader::new(get_fixture_file(&mut fixture_archive, "var/lib/dpkg/status")).lines()
+        ).filter(|pkg| {
+            pkg.as_ref().unwrap()
+                .get(DPKG_FIELD_PKG_NAME)
+                .map(|s| s == "cron-daemon-common")
+                .unwrap_or(false)
+        }).next().unwrap().unwrap();
+
+        let pkg = DebPackage::from_control(cron_daemon_common, &mut canonicalizer).unwrap();
+
+        // test metadata
+        assert_eq!(pkg.name(), "cron-daemon-common");
+        assert!(pkg.architecture().is_none());
+        assert_eq!(pkg.metadata.source, Some(String::from("cron")));
+        assert_eq!(pkg.status(), DebStatus::Installed);
+
+        // test conffiles
+        assert_eq!(pkg.conffiles.len(), file_map.len());
+        for (conffile, checksum) in pkg.conffiles.iter() {
+            assert!(file_map.contains_key(conffile.as_path()));
+            assert_eq!(
+                checksum.as_str(),
+                if conffile.file_name() == Some(".placeholder") {
+                    CRON_PLACEHOLDER_CHECKSUM
+                } else {
+                    CRONTAB_CHECKSUM
+                },
+                "{}",
+                conffile.as_str(),
+            );
+        }
     }
 
     #[test]
@@ -985,19 +1150,11 @@ mod tests {
             ),
         ]);
 
-        let mut debian_fixture = fixture(None);
-        let diversion_file = debian_fixture.entries()
-            .unwrap()
-            .filter(|res| if let Ok(entry) = res {
-                entry.path().unwrap() == Path::new("var/lib/dpkg/diversions")
-            } else {
-                true
-            })
-            .next()
-            .unwrap()
-            .unwrap();
-        let diversions = read_diversions(diversion_file).unwrap();
-
+        let mut fixture_archive = fixture(None);
+        let diversions = read_diversions(get_fixture_file(
+            &mut fixture_archive,
+            "var/lib/dpkg/diversions"
+        )).unwrap();
         assert_eq!(diversions, expected_diversions);
     }
 
