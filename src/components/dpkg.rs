@@ -833,11 +833,11 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::io::{self, Write};
     use std::time::{Duration, SystemTime};
 
     use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
-    use flate2::read::GzDecoder;
+    use flate2::{Compression, read::GzDecoder, write::GzEncoder};
     use tempfile::TempDir;
 
     use super::*;
@@ -880,6 +880,23 @@ mod tests {
             true
         }).next().unwrap().unwrap()
     }
+
+    fn get_package_paragraph<I, S, E>(
+        status: DebControlIterator<I>,
+        pkg_name: &str
+    ) -> HashMap<String, String>
+    where
+        I: Iterator<Item = std::result::Result<S, E>>,
+        S: AsRef<str>,
+        E: std::error::Error + std::marker::Send + std::marker::Sync + 'static,
+    {
+        status.filter(|pkg| pkg.as_ref().unwrap()
+            .get(DPKG_FIELD_PKG_NAME)
+            .map(|name| name == pkg_name)
+            .unwrap_or(false)
+        ).next().unwrap().unwrap()
+    }
+
 
     fn populate_test_rootfs<'a, P: AsRef<Utf8Path>, I: IntoIterator<Item = P>>(
         rootfs: &'a Dir,
@@ -1039,14 +1056,12 @@ mod tests {
         let mut canonicalizer = populate_test_rootfs(&rootfs, &mut file_map, &expected_conffiles);
 
         let mut fixture_archive = fixture(None);
-        let cron_daemon_common = DebControlIterator(
-            BufReader::new(get_fixture_file(&mut fixture_archive, "var/lib/dpkg/status")).lines()
-        ).filter(|pkg| {
-            pkg.as_ref().unwrap()
-                .get(DPKG_FIELD_PKG_NAME)
-                .map(|s| s == "cron-daemon-common")
-                .unwrap_or(false)
-        }).next().unwrap().unwrap();
+        let cron_daemon_common = get_package_paragraph(
+            DebControlIterator(
+                BufReader::new(get_fixture_file(&mut fixture_archive, "var/lib/dpkg/status")).lines()
+            ),
+            "cron-daemon-common"
+        );
 
         let pkg = DebPackage::from_control(cron_daemon_common, &mut canonicalizer).unwrap();
 
@@ -1223,6 +1238,187 @@ mod tests {
                 .map(Utf8PathBuf::clone)
                 .collect::<Vec<Utf8PathBuf>>()
         );
+    }
+
+    #[test]
+    fn test_changelog_timestamps_no_pkg_doc() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        rootfs.create_dir_all("usr/share/doc").unwrap();
+
+        let pkg = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata {
+                name: String::from("chunkah"),
+                architecture: Some(String::from("amd64")),
+                source: None,
+                status: DebStatus::Installed,
+            },
+        };
+
+        assert!(pkg.changelog_timestamps(&rootfs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_changelog_timestamps_no_pkg_changelog() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        rootfs.create_dir_all("usr/share/doc/chunkah").unwrap();
+
+        let pkg = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata {
+                name: String::from("chunkah"),
+                architecture: Some(String::from("amd64")),
+                source: None,
+                status: DebStatus::Installed,
+            },
+        };
+
+        assert!(pkg.changelog_timestamps(&rootfs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_changelog_timestamps_no_debian_format() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        let changelog_path = Utf8Path::new("usr/share/doc/chunkah")
+            .join(DPKG_CHANGELOG_FILENAMES[DPKG_CHANGELOG_FILENAMES.len() - 2]);
+
+        rootfs.create_dir_all(changelog_path.parent().unwrap()).unwrap();
+
+        {
+            // write something not in Debian format to a changelog file that may not be in Debian
+            // format
+            let mut changelog = GzEncoder::new(
+                rootfs.create(changelog_path).unwrap(),
+                Compression::default()
+            );
+            changelog.write_all(b"   Not\n--a\n<Debian@changelog>\n").unwrap();
+        }
+
+        let pkg = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata {
+                name: String::from("chunkah"),
+                architecture: Some(String::from("amd64")),
+                source: None,
+                status: DebStatus::Installed,
+            },
+        };
+
+        assert!(pkg.changelog_timestamps(&rootfs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_changelog_timestamps_bad_debian_format() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+        let changelog_path = Utf8Path::new("usr/share/doc/chunkah")
+            .join(DPKG_CHANGELOG_FILENAMES[0]);
+
+        rootfs.create_dir_all(changelog_path.parent().unwrap()).unwrap();
+
+        {
+            // write something not in Debian format to a changelog file that must be in Debian
+            // format
+            let mut changelog = GzEncoder::new(
+                rootfs.create(changelog_path).unwrap(),
+                Compression::default()
+            );
+            changelog.write_all(b"   Not\n--a\n<Debian@changelog>\n").unwrap();
+        }
+
+        let pkg = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata {
+                name: String::from("chunkah"),
+                architecture: Some(String::from("amd64")),
+                source: None,
+                status: DebStatus::Installed,
+            },
+        };
+
+        assert!(pkg.changelog_timestamps(&rootfs).is_err());
+    }
+
+    #[test]
+    fn test_changelog_timestamps_changelog_debian_gz() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+        let cron = DebPackage {
+            conffiles: HashMap::new(), // there are conffiles for cron but this test doesn't care
+            metadata: DebMetadata::try_from(get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "cron"
+            )).unwrap(),
+        };
+
+        let timestamps = cron.changelog_timestamps(&rootfs).unwrap();
+        let expected_timestamps = vec![
+            1749803437,
+            1743965279,
+            1743674649,
+            1740817641,
+            1740152012,
+            1738772969,
+            1730027168,
+            1716466384,
+            1711476514,
+            1709732567,
+            1709211526,
+            1709134029,
+            1705864380,
+            1705835445,
+            1705567890,
+            1703527986,
+            1702743315,
+            1700669427,
+            1699816278,
+            1698857795,
+            1697733680,
+            1696959944,
+            1693737035,
+            1693157424,
+            1692894660,
+            1692881763,
+            1692875591,
+            1692458158,
+            1692432725,
+            1692339722,
+            1692183211,
+            1692006182,
+            1692003957,
+            1691440201,
+            1690376478,
+            1677742435,
+            1677150617,
+            1676292407,
+            1676288216,
+            1676287768,
+            1676285533,
+            1673449946,
+            1673296375,
+            1670517031,
+            1669649511,
+            1669578095,
+            1668356816,
+            1664729679,
+            1658756623,
+            1658141547,
+            1657528410,
+            1656920235,
+            1655138008,
+            1654779079,
+            1654706698,
+            1654189719,
+            1652643682,
+            1652638642,
+            1652015695,
+            1626167081,
+            1614033804,
+            1581362166,
+            1568531623,
+        ];
+
+        assert_eq!(timestamps, expected_timestamps);
     }
 
     #[test]
@@ -1454,6 +1650,54 @@ mod tests {
             "bash"
         );
         assert_eq!(resolved, Utf8Path::new("/usr/bin/bash"));
+    }
+
+    #[test]
+    fn test_read_changelog_timestamps() {
+        let mut fixture_archive = fixture(None);
+        let gzip_changelog = GzDecoder::new(get_fixture_file(
+            &mut fixture_archive,
+            "usr/share/doc/gzip/changelog.Debian.gz"
+        ));
+
+        let timestamps = read_changelog_timestamps(gzip_changelog).unwrap();
+
+        // regenerate this list with:
+        // tar -xzOf tests/fixtures/debian-trixie-dpkgdb.tar.gz \
+        //   usr/share/doc/gzip/changelog.Debian.gz \
+        // | gunzip -c - | grep -E '^ --' | sed 's/^.\+>  //' \
+        // | xargs -n 1 -d '\n' date +%s -d | sort -nr
+        let expected_timestamps = vec![
+            1737087524,
+            1732966337,
+            1710003898,
+            1649557346,
+            1614727816,
+            1614391912,
+            1584637306,
+            1582667788,
+        ];
+
+        assert_eq!(timestamps, expected_timestamps);
+    }
+
+    #[test]
+    fn test_read_changelog_timestamps_disordered() {
+        let disordered_changelog = std::fs::File::open(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join("changelog.disordered.Debian")
+        ).unwrap();
+
+        let timestamps = read_changelog_timestamps(disordered_changelog).unwrap();
+        let expected_timestamps = vec![
+            1780933147,
+            1777900699,
+            1776914909,
+        ];
+
+        assert_eq!(timestamps, expected_timestamps);
     }
 
     #[test]

@@ -1,0 +1,129 @@
+chunkah (0.5.0) unstable; urgency=medium
+
+  ## Major changes
+
+  * Landed a major overhaul to the packing algorithm. This should give better results for
+    larger images (e.g. bootable desktop images). For data efficiency comparisons, see the
+    PR. Note that as a result of changing the algorithm, poor layer reuse is expected during
+    the upgrade from an image split using the previous chunkah version.
+    (https://github.com/coreos/chunkah/pull/107)
+  * Container images pushed to quay.io are now signed using Sigstore cosign with keyless
+    OIDC identity tokens from GitHub Actions. Users can verify that images were built by the
+    CI pipeline. (https://github.com/coreos/chunkah/pull/119)
+
+  ## Minor changes
+
+  * The chunkah container image now includes PQC-enabled rpm-sequoia from CentOS Stream 10,
+    allowing it to correctly split el10 images out of the box. Previously, users needed to
+    build chunkah from an el10 base to read PQC signatures in the rpmdb.
+    (https://github.com/coreos/chunkah/pull/118)
+
+  ## Internal changes
+
+  * Various release tooling improvements. (https://github.com/coreos/chunkah/pull/115)
+
+  ## Packaging changes
+
+  * Bumped `cap-std-ext` from 5.1.1 to 5.1.2, `clap` from 4.6.0 to 4.6.1, and `openssl` from
+    0.10.77 to 0.10.78. (https://github.com/coreos/chunkah/pull/116)
+
+ -- chunkah maintainers <chunkah@example.com>  Mon, 04 May 2026 09:18:19 -0400
+
+chunkah (0.6.0) unstable; urgency=high
+
+  ## Major changes
+
+  * Added support for `oci:` transport prefix on `--output`, allowing chunkah to write an
+    OCI directory layout directly to disk instead of creating an OCI archive. This avoids
+    the redundant tar/untar round-trip when used in Containerfiles (via `FROM oci:` instead
+    of `FROM oci-archive:`), giving a noticeable speed improvement of the overall image
+    build. Users building with Containerfiles are encouraged to switch to this format.
+    (https://github.com/coreos/chunkah/pull/134)
+
+  ## Minor changes
+
+  * Bumped the chunkah Fedora base image to 44. (https://github.com/coreos/chunkah/pull/135)
+  * Bumped minimum supported Rust version to 1.92.0. (https://github.com/coreos/chunkah/pull/131)
+  * Added documentation on the minimum bootc versions required to use chunkah-chunked
+    images. (https://github.com/coreos/chunkah/pull/129)
+
+  ## Internal changes
+
+  * Added a Zizmor CI workflow for static analysis of GitHub Actions and applied its
+    security recommendations. (https://github.com/coreos/chunkah/pull/122)
+  * Improved the `chunk-image-series` and `analyze-layer-reuse` tooling scripts.
+    (https://github.com/coreos/chunkah/pull/126)
+  * Converted the polish-notes OpenCode command to an agent skill for cross-agent-harness
+    compatibility. (https://github.com/coreos/chunkah/pull/138)
+
+  ## Packaging changes
+
+  * Bumped `ocidir` from 0.7.1 to 0.7.2 and `openssl` from 0.10.78 to 0.10.79.
+    (https://github.com/coreos/chunkah/pull/124)
+  * Bumped `openssl` from 0.10.79 to 0.10.80 and `tar` from 0.4.45 to 0.4.46 (includes a PAX
+    header desync security fix). (https://github.com/coreos/chunkah/pull/133)
+  * Bumped `serde_json` from 1.0.149 to 1.0.150. (https://github.com/coreos/chunkah/pull/139)
+  * Bumped `sigstore/cosign-installer` from 4.1.1 to 4.1.2 and `zizmorcore/zizmor-action`
+    from 0.5.3 to 0.5.6.
+    (https://github.com/coreos/chunkah/pull/130, https://github.com/coreos/chunkah/pull/132)
+
+  ## New Contributors
+
+  * @dustymabe made their first contribution in https://github.com/coreos/chunkah/pull/126
+  * @HastD made their first contribution in https://github.com/coreos/chunkah/pull/122
+
+ -- chunkah maintainers <chunkah@example.com>  Mon, 08 Jun 2026 11:39:07 -0400
+
+chunkah (0.4.0) unstable; urgency=low
+
+  ## Major changes
+
+  * Added support for Arch Linux-based images by implementing a new component repository
+    for ALPM/pacman package databases. This enables chunkah to split Arch Linux container
+    images into content-based layers, just like it does for RPM-based images.
+    (https://github.com/coreos/chunkah/pull/50)
+  * Added `user.update-interval` xattr support for specifying component update frequency
+    using human-readable labels (e.g. `daily`, `weekly`, `monthly`) or a number of days.
+    This enables better packing decisions for xattr-based components, which previously
+    lacked stability information. Components without an explicit interval now default to
+    weekly stability, replacing an unreliable heuristic that was too sensitive to churny
+    outliers. (https://github.com/coreos/chunkah/pull/100, https://github.com/coreos/chunkah/pull/101)
+  * Added `-t`/`--tag` switch to embed image names in OCI archives. When loading a chunked
+    image with `podman load` or `docker load`, the image is now automatically tagged with
+    the specified name, removing the need for a manual `podman tag` step.
+    (https://github.com/coreos/chunkah/pull/105)
+
+  ## Minor changes
+
+  * Added a warning when the rootfs contains an unpruned ostree sysroot (`/sysroot/ostree`),
+    which produces poor chunking results due to the content-addressed object store. The
+    warning points users to the `--prune /sysroot/` flag.
+    (https://github.com/coreos/chunkah/pull/99)
+  * Dropped the "experimental" alert box from the README, reflecting growing real-world
+    adoption and API stability (https://github.com/coreos/chunkah/pull/96)
+  * Fixed a broken link to the zstd:chunked documentation in the README
+    (https://github.com/coreos/chunkah/pull/95)
+  * Clarified in the README that `user.update-interval` only needs to be set on a single
+    file within a component (https://github.com/coreos/chunkah/pull/102)
+
+  ## Internal changes
+
+  * Various tooling improvements: fixed layer size comparison in the reuse analyzer to
+    consistently use uncompressed sizes, added support for local container-storage images in
+    the chunking scripts, and added stability info to the manifest output
+    (https://github.com/coreos/chunkah/pull/106)
+
+  ## Packaging changes
+
+  * Bumped `indexmap` from 2.13.0 to 2.13.1 (https://github.com/coreos/chunkah/pull/104)
+  * Bumped `indexmap` from 2.13.1 to 2.14.0 and `openssl` from 0.10.76 to 0.10.77
+    (https://github.com/coreos/chunkah/pull/109)
+
+  ## New Contributors
+
+  * @marcoh00 made their first contribution in https://github.com/coreos/chunkah/pull/50
+  * @cgwalters made their first contribution in https://github.com/coreos/chunkah/pull/99
+
+ -- chunkah maintainers <chunkah@example.com>  Wed, 22 Apr 2026 23:28:29 -0400
+
+# Adapted from https://github.com/coreos/chunkah/releases
