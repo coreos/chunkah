@@ -833,6 +833,7 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::io::{self, Write};
     use std::time::{Duration, SystemTime};
 
@@ -1341,81 +1342,119 @@ mod tests {
     #[test]
     fn test_changelog_timestamps_changelog_debian_gz() {
         let (_tempdir, rootfs) = unpack_fixture(None);
-        let cron = DebPackage {
-            conffiles: HashMap::new(), // there are conffiles for cron but this test doesn't care
+        let sed = DebPackage {
+            conffiles: HashMap::new(),
             metadata: DebMetadata::try_from(get_package_paragraph(
                 DebControlIterator(
                     BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
                 ),
-                "cron"
+                "sed"
             )).unwrap(),
         };
 
-        let timestamps = cron.changelog_timestamps(&rootfs).unwrap();
+        let timestamps = sed.changelog_timestamps(&rootfs).unwrap();
+
+        // regenerate this list (and others in other test cases) with:
+        //     tar -xzOf tests/fixtures/debian-trixie-dpkgdb.tar.gz \
+        //       usr/share/doc/sed/changelog.Debian.gz \
+        //     | gunzip -c - | grep -E '^ --' | sed 's/^.\+>  //' \
+        //     | xargs -n 1 -d '\n' date +%s -d | sort -nr
         let expected_timestamps = vec![
-            1749803437,
-            1743965279,
-            1743674649,
-            1740817641,
-            1740152012,
-            1738772969,
-            1730027168,
-            1716466384,
-            1711476514,
-            1709732567,
-            1709211526,
-            1709134029,
-            1705864380,
-            1705835445,
-            1705567890,
-            1703527986,
-            1702743315,
-            1700669427,
-            1699816278,
-            1698857795,
-            1697733680,
-            1696959944,
-            1693737035,
-            1693157424,
-            1692894660,
-            1692881763,
-            1692875591,
-            1692458158,
-            1692432725,
-            1692339722,
-            1692183211,
-            1692006182,
-            1692003957,
-            1691440201,
-            1690376478,
-            1677742435,
-            1677150617,
-            1676292407,
-            1676288216,
-            1676287768,
-            1676285533,
-            1673449946,
-            1673296375,
-            1670517031,
-            1669649511,
-            1669578095,
-            1668356816,
-            1664729679,
-            1658756623,
-            1658141547,
-            1657528410,
-            1656920235,
-            1655138008,
-            1654779079,
-            1654706698,
-            1654189719,
-            1652643682,
-            1652638642,
-            1652015695,
-            1626167081,
-            1614033804,
-            1581362166,
-            1568531623,
+            1776757665,
+            1704152234,
+            1672948525,
+            1671626670,
+            1630414513,
+        ];
+
+        assert_eq!(timestamps, expected_timestamps);
+    }
+
+    #[test]
+    fn test_changelog_timestamps_news_debian_gz() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+        let adduser = DebPackage {
+            conffiles: HashMap::new(), // there are conffiles for adduser but this test doesn't care
+            metadata: DebMetadata::try_from(get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "adduser"
+            )).unwrap(),
+        };
+
+        let timestamps = adduser.changelog_timestamps(&rootfs).unwrap();
+        let expected_timestamps = vec![
+            1730229283,
+            1686326679,
+            1671984691,
+            1669849200,
+            1658307081,
+            1657737000,
+        ];
+
+        assert_eq!(timestamps, expected_timestamps);
+    }
+
+    #[test]
+    fn test_changelog_timestamps_changelog_gz() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+        let sensible_utils = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata::try_from(get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "sensible-utils"
+            )).unwrap(),
+        };
+
+        let timestamps = sensible_utils.changelog_timestamps(&rootfs).unwrap();
+        let expected_timestamps = vec![
+            1745241602,
+            1719256364,
+            1718574293,
+            1707069915,
+            1688512575,
+            1687033088,
+            1683532561,
+            1679178818,
+            1673713722,
+            1630259084,
+            1629992831,
+            1629840398,
+            1610488910,
+            1594162829,
+            1573993282,
+        ];
+
+        assert_eq!(timestamps, expected_timestamps);
+    }
+
+    #[test]
+    fn test_changelog_timestamps_news_gz() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+        let whiptail = DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata::try_from(get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "whiptail"
+            )).unwrap(),
+        };
+
+        // delete everything in usr/share/doc/whiptail other than NEWS.gz to force the changelog
+        // reader to read it
+        rootfs.open_dir("usr/share/doc/whiptail").unwrap().entries().unwrap()
+            .filter(|entry|
+                entry.as_ref().map(|e| e.file_name() != OsStr::new("NEWS.gz")).unwrap_or(true)
+            )
+            .for_each(|entry| entry.unwrap().remove_file().unwrap());
+
+        let timestamps = whiptail.changelog_timestamps(&rootfs).unwrap();
+        let expected_timestamps = vec![
+            1521464842,
         ];
 
         assert_eq!(timestamps, expected_timestamps);
@@ -1661,12 +1700,6 @@ mod tests {
         ));
 
         let timestamps = read_changelog_timestamps(gzip_changelog).unwrap();
-
-        // regenerate this list with:
-        // tar -xzOf tests/fixtures/debian-trixie-dpkgdb.tar.gz \
-        //   usr/share/doc/gzip/changelog.Debian.gz \
-        // | gunzip -c - | grep -E '^ --' | sed 's/^.\+>  //' \
-        // | xargs -n 1 -d '\n' date +%s -d | sort -nr
         let expected_timestamps = vec![
             1737087524,
             1732966337,
