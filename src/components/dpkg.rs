@@ -50,12 +50,33 @@ const DPKG_INFO_LIST_EXT: &str = "list";
 /// File extension for package file checksums
 const DPKG_INFO_CHECKSUMS_EXT: &str = "md5sums";
 
-/// Priority-sorted list of possible filenames for Debian-formatted package changelogs
+/// Priority-sorted list of possible filenames for Debian-formatted package changelogs.
+///
+/// Rationale for the given priority is as follows:
+/// - `changelog.Debian.gz`: If this exists, this is always the package maintainer's changelog, and
+///   should detail every change (and, importantly, the change's timestamp) published for that
+///   particular package.
+/// - `changelog.gz`: For "non-native" packages, this is usually the upstream changelog; however,
+///   for software maintained by the Debian project itself (e.g. `apt`, `dpkg`), this file is used
+///   instead of `changelog.Debian.gz`. Some non-native packages may also use this for their Debian
+///   packaging changelog in legacy scenarios.
+/// - `NEWS.gz`: Per the Debian policy manual, this _can_ be used as both the Debian package
+///   changelog and the upstream changelog if the maintainer for both the upstream software and the
+///   Debian package are the same, although this is uncommon.
+///
+/// There is often a `NEWS.Debian.gz` file that can be found alongside these other changelog files,
+/// but it is not included here as its intent is to be a Debian-formatted changelog only consisting
+/// of curated, noteworthy changes, and may not capture the full history of updates for a
+/// particular package.
+///
+/// References:
+/// - [Debian Policy Manual - 12.7 Changelog files and release notes](https://www.debian.org/doc/debian-policy/ch-docs.html#changelog-files-and-release-notes)
+/// - [Debian Policy Manual - 4.4 Debian changelog: `debian/changelog`](https://www.debian.org/doc/debian-policy/ch-source.html#debian-changelog-debian-changelog)
+/// - [Debian Developer Reference - 6.3.5 Supplementing changelogs with `NEWS.Debian` files](https://www.debian.org/doc/manuals/developers-reference/best-pkging-practices.html#supplementing-changelogs-with-news-debian-files)
 const DPKG_CHANGELOG_FILENAMES: &[&str] = &[
     "changelog.Debian.gz",
-    "NEWS.Debian.gz",
     "changelog.gz",
-    "NEWS.gz"
+    "NEWS.gz",
 ];
 
 /// MD5 checksum of an empty/null file
@@ -1371,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn test_changelog_timestamps_news_debian_gz() {
+    fn test_changelog_timestamps_changelog_gz() {
         let (_tempdir, rootfs) = unpack_fixture(None);
         let adduser = DebPackage {
             conffiles: HashMap::new(), // there are conffiles for adduser but this test doesn't care
@@ -1385,47 +1406,40 @@ mod tests {
 
         let timestamps = adduser.changelog_timestamps(&rootfs).unwrap();
         let expected_timestamps = vec![
-            1730229283,
-            1686326679,
+            1746555946,
+            1746189596,
+            1743168067,
+            1742636454,
+            1742622713,
+            1742566410,
+            1742476886,
+            1741444082,
+            1741118233,
+            1741027103,
+            1740473987,
+            1740258695,
+            1740207380,
+            1740085317,
+            1730485194,
+            1687893743,
+            1687891681,
+            1687612928,
+            1685030075,
+            1684272432,
+            1678308342,
+            1675768116,
             1671984691,
-            1669849200,
-            1658307081,
+            1662407878,
+            1661283601,
+            1661110929,
+            1660051197,
+            1658822272,
+            1658519445,
+            1658383813,
             1657737000,
-        ];
-
-        assert_eq!(timestamps, expected_timestamps);
-    }
-
-    #[test]
-    fn test_changelog_timestamps_changelog_gz() {
-        let (_tempdir, rootfs) = unpack_fixture(None);
-        let sensible_utils = DebPackage {
-            conffiles: HashMap::new(),
-            metadata: DebMetadata::try_from(get_package_paragraph(
-                DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
-                ),
-                "sensible-utils"
-            )).unwrap(),
-        };
-
-        let timestamps = sensible_utils.changelog_timestamps(&rootfs).unwrap();
-        let expected_timestamps = vec![
-            1745241602,
-            1719256364,
-            1718574293,
-            1707069915,
-            1688512575,
-            1687033088,
-            1683532561,
-            1679178818,
-            1673713722,
-            1630259084,
-            1629992831,
-            1629840398,
-            1610488910,
-            1594162829,
-            1573993282,
+            1647264060,
+            1646516097,
+            1646303770,
         ];
 
         assert_eq!(timestamps, expected_timestamps);
@@ -1434,7 +1448,7 @@ mod tests {
     #[test]
     fn test_changelog_timestamps_news_gz() {
         let (_tempdir, rootfs) = unpack_fixture(None);
-        let whiptail = DebPackage {
+        let sensible_utils = DebPackage {
             conffiles: HashMap::new(),
             metadata: DebMetadata::try_from(get_package_paragraph(
                 DebControlIterator(
@@ -1444,15 +1458,14 @@ mod tests {
             )).unwrap(),
         };
 
-        // delete everything in usr/share/doc/whiptail other than NEWS.gz to force the changelog
-        // reader to read it
+        // delete everything but NEWS.gz from the directory to force it to take precedence
         rootfs.open_dir("usr/share/doc/whiptail").unwrap().entries().unwrap()
             .filter(|entry|
                 entry.as_ref().map(|e| e.file_name() != OsStr::new("NEWS.gz")).unwrap_or(true)
             )
             .for_each(|entry| entry.unwrap().remove_file().unwrap());
 
-        let timestamps = whiptail.changelog_timestamps(&rootfs).unwrap();
+        let timestamps = sensible_utils.changelog_timestamps(&rootfs).unwrap();
         let expected_timestamps = vec![
             1521464842,
         ];
