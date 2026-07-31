@@ -287,7 +287,10 @@ impl DpkgRepo {
             for (path, checksum) in pkg.conffiles.into_iter() {
                 // only associate a config file with a package if its contents are exactly as
                 // shipped by the package
-                if compute_md5(canonicalizer.get_root(), &path)? == checksum {
+                if rootfs.is_file(path.strip_prefix("/").unwrap_or(path.as_ref())) && compute_md5(
+                    canonicalizer.get_root(),
+                    &path
+                )? == checksum {
                     path_to_components.entry(path).or_default().push(component_id);
                 } else {
                     // mark the conffile's original checksum as orphaned in case it was moved
@@ -458,7 +461,8 @@ impl DebPackage {
                 continue;
             }
 
-            match read_changelog_timestamps(GzDecoder::new(rootfs.open(&changelog_path)?)) {
+            match read_changelog_timestamps(GzDecoder::new(rootfs.open(&changelog_path)?))
+                .with_context(|| format!("Reading changelog file '{}'", changelog_path)) {
                 Ok(timestamps) => return Ok(timestamps),
                 Err(e) => {
                     // always error if the changelog uses a Debian filename; there is no reason
@@ -807,6 +811,11 @@ fn resolve_diversion<'a>(
 fn read_changelog_timestamps(mut changelog_file: impl Read) -> Result<Vec<u64>> {
     let mut changelog = String::new();
     changelog_file.read_to_string(&mut changelog)?;
+
+    // trim trailing whitespace, some changelogs have whitespace on empty lines which causes the
+    // parser to fail
+    let changelog = changelog.lines().map(str::trim_end)
+        .fold(String::new(), |acc, line| acc + "\n" + line) + "\n";
 
     let changelog: ChangeLog = changelog.parse()?;
     let mut timestamps: Vec<u64> = changelog.iter()
