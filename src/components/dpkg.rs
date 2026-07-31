@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
@@ -892,6 +891,7 @@ fn compute_md5(rootfs: &Dir, path: &Utf8Path) -> Result<String> {
 mod tests {
     use std::ffi::OsStr;
     use std::io::{self, Write};
+    use std::path::Path;
     use std::time::{Duration, SystemTime};
 
     use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
