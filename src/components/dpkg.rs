@@ -898,6 +898,7 @@ mod tests {
     use flate2::{Compression, read::GzDecoder, write::GzEncoder};
     use tempfile::TempDir;
 
+    use crate::scan::Scanner;
     use super::*;
     use super::super::{FileInfo, FileType};
 
@@ -1737,6 +1738,141 @@ mod tests {
                 ),
             ]),
         ).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_load_from_dpkg_db() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+        let files = Scanner::new(&rootfs).scan().unwrap();
+        // let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+
+        let repo = DpkgRepo::load(&rootfs, &files, 0).unwrap().unwrap();
+
+        // Test paths that are known to be claimed by the test fixture
+        let claims = repo.strong_claims_for_path(
+            Utf8Path::new("/usr/bin/passwd"),
+            &FileInfo::dummy(FileType::File),
+        );
+        assert!(!claims.is_empty(), "/usr/bin/passwd should be claimed");
+        assert_eq!(repo.component_info(claims[0]).name, "shadow");
+
+        let claims = repo.strong_claims_for_path(
+            Utf8Path::new("/usr/share/vim/vim91"),
+            &FileInfo::dummy(FileType::Directory),
+        );
+        assert!(!claims.is_empty(), "/usr/share/vim/vim91 should be claimed");
+        assert_eq!(repo.component_info(claims[0]).name, "vim");
+
+        let claims = repo.strong_claims_for_path(
+            Utf8Path::new("/usr/lib/apt/apt-helper"),
+            &FileInfo::dummy(FileType::File),
+        );
+        assert!(!claims.is_empty(), "/usr/lib/apt/apt-helper should be claimed");
+        assert_eq!(repo.component_info(claims[0]).name, "apt");
+    }
+
+    #[test]
+    fn test_weak_claims_for_path() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+
+        let pkgs = vec![
+            DebPackage {
+                conffiles: HashMap::new(),
+                metadata: DebMetadata {
+                    name: String::from("bash"),
+                    architecture: Some(String::from("amd64")),
+                    source: Some(String::from("bash")),
+                    status: DebStatus::Installed,
+                },
+            },
+        ];
+
+        // Write a file at a "moved" path. The rootfs has no /usr/bin/bash, so that file in the
+        // package's file list is orphaned. The file's recorded digest is written out to match the
+        // digest of the "moved" file so the bash component reclaims it.
+        let moved_path = Utf8Path::new("/moved/bash");
+        rootfs.create_dir_all(moved_path.parent().unwrap().strip_prefix("/").unwrap()).unwrap();
+        let content = "x".repeat(1024);
+        rootfs.write(moved_path.strip_prefix("/").unwrap(), &content).unwrap();
+        let digest = compute_md5(&rootfs, moved_path).unwrap();
+
+        rootfs.create_dir_all("var/lib/dpkg/info").unwrap();
+        rootfs.write("var/lib/dpkg/info/bash.list", "/usr/bin/bash").unwrap();
+        rootfs.write(
+            "var/lib/dpkg/info/bash.md5sums",
+            format!("{}  usr/bin/bash", digest)
+        ).unwrap();
+
+        let files = Scanner::new(&rootfs).scan().unwrap();
+        let mut canonicalizer = Canonicalizer::new(&rootfs, &files);
+        let repo = DpkgRepo::load_from_pkgs(pkgs, HashMap::new(), &mut canonicalizer, 0).unwrap();
+
+        let claims = repo.weak_claims_for_path(
+            &rootfs,
+            moved_path,
+            &files[moved_path],
+        ).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(repo.component_info(claims[0]).name, "bash");
+    }
+
+    #[test]
+    fn test_weak_claims_for_path_ambiguous() {
+        let (_tempdir, rootfs) = get_temp_rootfs();
+
+        let pkgs = vec![
+            DebPackage {
+                conffiles: HashMap::new(),
+                metadata: DebMetadata {
+                    name: String::from("bash"),
+                    architecture: Some(String::from("amd64")),
+                    source: Some(String::from("bash")),
+                    status: DebStatus::Installed,
+                },
+            },
+            DebPackage {
+                conffiles: HashMap::new(),
+                metadata: DebMetadata {
+                    name: String::from("libc6"),
+                    architecture: Some(String::from("amd64")),
+                    source: Some(String::from("glibc")),
+                    status: DebStatus::Installed,
+                },
+            },
+        ];
+
+        // Write a file and set two packages from different components to have the same orphaned
+        // digest. (/usr/bin/bash from bash and /usr/lib/x86_64-linux-gnu/libc.so.6 from glibc)
+        let ambiguous_path = Utf8Path::new("/data.bin");
+        let content = "x.".repeat(1024);
+        rootfs.write(ambiguous_path.strip_prefix("/").unwrap(), &content).unwrap();
+        let digest = compute_md5(&rootfs, ambiguous_path).unwrap();
+
+        rootfs.create_dir_all("var/lib/dpkg/info").unwrap();
+        rootfs.write("var/lib/dpkg/info/bash.list", "/usr/bin/bash").unwrap();
+        rootfs.write(
+            "var/lib/dpkg/info/bash.md5sums",
+            format!("{}  usr/bin/bash", digest)
+        ).unwrap();
+        rootfs.write(
+            "var/lib/dpkg/info/libc6:amd64.list",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6"
+        ).unwrap();
+        rootfs.write(
+            "var/lib/dpkg/info/libc6:amd64.md5sums",
+            format!("{}  usr/lib/x86_64-linux-gnu/libc.so.6", digest)
+        ).unwrap();
+
+        let files = Scanner::new(&rootfs).scan().unwrap();
+        let mut canonicalizer = Canonicalizer::new(&rootfs, &files);
+        let repo = DpkgRepo::load_from_pkgs(pkgs, HashMap::new(), &mut canonicalizer, 0).unwrap();
+
+        let claims = repo.weak_claims_for_path(
+            &rootfs,
+            ambiguous_path,
+            &files[Utf8Path::new(ambiguous_path)],
+        ).unwrap();
+        assert!(claims.is_empty(), "ambiguous digest should not be claimed");
     }
 
     #[test]
