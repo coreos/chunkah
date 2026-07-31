@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -270,7 +271,8 @@ impl DpkgRepo {
             // Collect hashes of orphaned files
             let orphan_hashes = pkg.get_orphan_hashes(
                 canonicalizer.get_root(),
-                canonicalizer.get_file_map()
+                canonicalizer.get_file_map(),
+                &diversions,
             )?;
             for hash in orphan_hashes.into_iter() {
                 orphan_digest_to_components.entry(hash).or_default().push(component_id);
@@ -287,6 +289,10 @@ impl DpkgRepo {
                 // shipped by the package
                 if compute_md5(canonicalizer.get_root(), &path)? == checksum {
                     path_to_components.entry(path).or_default().push(component_id);
+                } else {
+                    // mark the conffile's original checksum as orphaned in case it was moved
+                    // elsewhere
+                    orphan_digest_to_components.entry(checksum).or_default().push(component_id);
                 }
             }
         }
@@ -297,7 +303,11 @@ impl DpkgRepo {
             .filter_map(|(digest, ids)| {
                 let unique_ids: HashSet<ComponentId> = ids.into_iter().collect();
                 if unique_ids.len() > 1 {
-                    tracing::trace!(digest = %digest, components = unique_ids.len(), "excluding ambiguous orphan digest");
+                    tracing::trace!(
+                        digest = %digest,
+                        components = unique_ids.len(),
+                        "excluding ambiguous orphan digest"
+                    );
                     None
                 } else {
                     unique_ids.into_iter().next().map(move |id| (digest, id))
@@ -474,40 +484,57 @@ impl DebPackage {
         Ok(Vec::new())
     }
 
-    /// Returns a list of file hashes that do not correspond to a known (non-empty) file on the
-    /// rootfs.
-    fn get_orphan_hashes(&self, rootfs: &Dir, files: &FileMap) -> Result<Vec<String>> {
+    /// Returns a list of file hashes associated with this package that do not correspond to a known
+    /// (non-empty) file on the rootfs. Returns an empty list if no checksum listing could be
+    /// found.
+    ///
+    /// This method does not handle orphaned conffiles, which may occur if a package's distributed
+    /// configuration file is renamed to preserve an original copy while allowing for a customized
+    /// version to be kept in the canonical location.
+    fn get_orphan_hashes(
+        &self,
+        rootfs: &Dir,
+        files: &FileMap,
+        diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
+    ) -> Result<Vec<String>> {
         self.get_pkg_info(rootfs, DPKG_INFO_CHECKSUMS_EXT)?.map(|md5sums_file| {
-            BufReader::new(md5sums_file).lines()
-                .filter_map(|line| match line {
-                    Ok(line) => match line.split_once("  ") {
-                        Some((sum, path)) => {
-                            if files.contains_key(Utf8Path::new(&path)) {
-                                // exclude paths that exist on rootfs (not orphaned)
-                                None
-                            } else if sum == EMPTY_FILE_MD5SUM {
-                                // exclude empty files (determined by comparing with the hash of an
-                                // empty file)
-                                None
-                            } else {
-                                Some(Ok(sum.to_string()))
-                            }
-                        },
-                        None => {
-                            // don't blow up the rechunker just because one line is formatted
-                            // improperly
-                            tracing::warn!(
-                                package = self.name(),
-                                "Invalid md5sum line for package: {}",
-                                line
-                            );
+            BufReader::new(md5sums_file).lines().filter_map(|line| match line {
+                Ok(line) => match line.split_once("  ") {
+                    Some((sum, path)) => {
+                        // make the path absolute if it is not
+                        let mut path: Cow<'_, Utf8Path> = Cow::from(Utf8Path::new(path));
+                        if !path.is_absolute() {
+                            path = Cow::Owned(Utf8Path::new("/").join(path));
+                        }
+
+                        // resolve any diversions in the path
+                        let path = resolve_diversion(path.as_ref(), diversions, self.name());
+
+                        if files.contains_key(path) {
+                            // exclude paths that exist on the rootfs (not orphaned)
                             None
-                        },
+                        } else if sum == EMPTY_FILE_MD5SUM {
+                            // exclude empty files (determined by comparing the hash with the hash
+                            // of an empty file)
+                            None
+                        } else {
+                            Some(Ok(sum.to_string()))
+                        }
                     },
-                    Err(e) => Some(Err(anyhow::Error::from(e))),
-                })
-                .collect()
-        }).unwrap_or(Ok(Vec::new()))
+                    None => {
+                        // don't blow up the rechunker just because one line is formatted
+                        // improperly
+                        tracing::warn!(
+                            package = self.name(),
+                            "Invalid md5sum line for package: {}",
+                            line
+                        );
+                        None
+                    }
+                },
+                Err(e) => Some(Err(anyhow::Error::from(e))),
+            })
+        }).into_iter().flatten().collect()
     }
 }
 
@@ -1164,7 +1191,8 @@ mod tests {
         let mut canonicalizer = populate_test_rootfs(
             &rootfs,
             &mut file_map,
-            files.as_slice());
+            files.as_slice()
+        );
 
         let vim_tiny = DebPackage {
             conffiles: HashMap::from([
@@ -1220,7 +1248,8 @@ mod tests {
         let mut canonicalizer = populate_test_rootfs(
             &rootfs,
             &mut file_map,
-            files.as_slice());
+            &files,
+        );
 
         let vim_tiny = DebPackage {
             conffiles: HashMap::from([
@@ -1471,6 +1500,234 @@ mod tests {
         ];
 
         assert_eq!(timestamps, expected_timestamps);
+    }
+
+    #[test]
+    fn test_get_orphan_hashes_no_files_orphaned() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+
+        // populate rootfs
+        let mut file_map = FileMap::new();
+        let mut canonicalizer = populate_test_rootfs(
+            &rootfs,
+            &mut file_map,
+            &[
+                "/usr/bin/vim.tiny",
+                "/usr/share/bug/vim-tiny/presubj",
+                "/usr/share/bug/vim-tiny/script",
+                "/usr/share/doc/vim-tiny/changelog.Debian.gz",
+                "/usr/share/doc/vim-tiny/changelog.gz",
+                "/usr/share/doc/vim-tiny/copyright",
+                "/usr/share/lintian/overrides/vim-tiny",
+                "/usr/share/vim/vim91/doc/README.Debian",
+                "/usr/share/vim/vim91/doc/help.txt",
+                "/usr/share/vim/vim91/doc/tags",
+            ],
+        );
+
+        let vim_tiny = DebPackage::from_control(
+            get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "vim-tiny",
+            ),
+            &mut canonicalizer,
+        ).unwrap();
+
+        assert!(vim_tiny.get_orphan_hashes(
+            &rootfs,
+            &file_map,
+            &HashMap::new(),
+        ).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_get_orphan_hashes_some_files_orphaned() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+
+        // populate rootfs
+        let mut file_map = FileMap::new();
+        let mut canonicalizer = populate_test_rootfs(
+            &rootfs,
+            &mut file_map,
+            &[
+                "/usr/bin/vim.tiny",
+                "/usr/share/bug/vim-tiny/presubj",
+                "/usr/share/bug/vim-tiny/script",
+                "/usr/share/doc/vim-tiny/changelog.Debian.gz",
+                "/usr/share/doc/vim-tiny/changelog.gz",
+                "/usr/share/doc/vim-tiny/copyright",
+                "/usr/share/lintian/overrides/vim-tiny",
+            ],
+        );
+
+        let vim_tiny = DebPackage::from_control(
+            get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "vim-tiny",
+            ),
+            &mut canonicalizer,
+        ).unwrap();
+
+        let orphans = vim_tiny.get_orphan_hashes(&rootfs, &file_map, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            orphans.iter().map(|s| s.as_str()).collect::<HashSet<&str>>(),
+            HashSet::from([
+                "43263a985cd7e3073ebf89ee0ee045f2", // /usr/share/vim/vim91/doc/README.Debian
+                "50187ea43bfb3b7859ae6b966a1c64bc", // /usr/share/vim/vim91/doc/help.txt
+                "836d65467ff06eae8348c10424c8030e", // /usr/share/vim/vim91/doc/tags
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_get_orphan_hashes_all_files_orphaned() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+
+        let file_map = FileMap::new();
+        let mut canonicalizer = Canonicalizer::new(&rootfs, &file_map);
+
+        let vim_tiny = DebPackage::from_control(
+            get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "vim-tiny",
+            ),
+            &mut canonicalizer,
+        ).unwrap();
+
+        let orphans = vim_tiny.get_orphan_hashes(&rootfs, &file_map, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            orphans.iter().map(|s| s.as_str()).collect::<HashSet<&str>>(),
+            HashSet::from([
+                "77a993456b401b9e191c82cf54d1524a", // /usr/bin/vim.tiny
+                "8fca4b35618057e97c517350bc623d82", // /usr/share/bug/vim-tiny/presubj
+                "3bf849d905a93ddc7f7703774131a8f2", // /usr/share/bug/vim-tiny/script
+                "d1b4a4d0867dc06a316c760a78fab533", // /usr/share/doc/vim-tiny/changelog.Debian.gz
+                "cc73dfd4b7f4d29760d6043a4cd296b8", // /usr/share/doc/vim-tiny/changelog.gz
+                "56f3227d93ea0546dbe3e8497cbf502a", // /usr/share/doc/vim-tiny/copyright
+                "f381287c7625caed99e744dc236b31f9", // /usr/share/lintian/overrides/vim-tiny
+                "43263a985cd7e3073ebf89ee0ee045f2", // /usr/share/vim/vim91/doc/README.Debian
+                "50187ea43bfb3b7859ae6b966a1c64bc", // /usr/share/vim/vim91/doc/help.txt
+                "836d65467ff06eae8348c10424c8030e", // /usr/share/vim/vim91/doc/tags
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_get_orphan_hashes_handles_diversions() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+
+        // populate rootfs
+        let mut file_map = FileMap::new();
+        let mut canonicalizer = populate_test_rootfs(
+            &rootfs,
+            &mut file_map,
+            &[
+                "/usr/bin/vim.tiny",
+                "/usr/share/bug/vim-tiny/presubj",
+                "/usr/share/bug/vim-tiny/script",
+                "/usr/share/doc/vim-tiny/changelog.Debian.gz",
+                "/usr/share/doc/vim-tiny/changelog.gz",
+                "/usr/share/doc/vim-tiny/copyright",
+                "/usr/share/lintian/overrides/vim-tiny",
+                "/usr/share/vim/vim91/doc/README.Debian",
+                "/usr/share/vim/vim91/doc/help.txt.vim-tiny",
+                "/usr/share/vim/vim91/doc/tags.vim-tiny",
+            ],
+        );
+
+        let vim_tiny = DebPackage::from_control(
+            get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "vim-tiny",
+            ),
+            &mut canonicalizer,
+        ).unwrap();
+
+        assert!(vim_tiny.get_orphan_hashes(
+            &rootfs,
+            &file_map,
+            &HashMap::from([
+                (
+                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
+                    DpkgFileDiversion {
+                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-tiny"),
+                        owner: Some(String::from("vim-runtime")),
+                    },
+                ),
+                (
+                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
+                    DpkgFileDiversion {
+                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-tiny"),
+                        owner: Some(String::from("vim-runtime")),
+                    },
+                ),
+            ]),
+        ).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_get_orphan_hashes_diversion_owner() {
+        let (_tempdir, rootfs) = unpack_fixture(None);
+
+        // populate rootfs
+        let mut file_map = FileMap::new();
+        let mut canonicalizer = populate_test_rootfs(
+            &rootfs,
+            &mut file_map,
+            &[
+                "/usr/bin/vim.tiny",
+                "/usr/share/bug/vim-tiny/presubj",
+                "/usr/share/bug/vim-tiny/script",
+                "/usr/share/doc/vim-tiny/changelog.Debian.gz",
+                "/usr/share/doc/vim-tiny/changelog.gz",
+                "/usr/share/doc/vim-tiny/copyright",
+                "/usr/share/lintian/overrides/vim-tiny",
+                "/usr/share/vim/vim91/doc/README.Debian",
+                "/usr/share/vim/vim91/doc/help.txt",
+                "/usr/share/vim/vim91/doc/tags",
+            ],
+        );
+
+        let vim_tiny = DebPackage::from_control(
+            get_package_paragraph(
+                DebControlIterator(
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                ),
+                "vim-tiny",
+            ),
+            &mut canonicalizer,
+        ).unwrap();
+
+        assert!(vim_tiny.get_orphan_hashes(
+            &rootfs,
+            &file_map,
+            &HashMap::from([
+                (
+                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
+                    DpkgFileDiversion {
+                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-runtime"),
+                        owner: Some(String::from("vim-tiny")),
+                    },
+                ),
+                (
+                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
+                    DpkgFileDiversion {
+                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-runtime"),
+                        owner: Some(String::from("vim-tiny")),
+                    },
+                ),
+            ]),
+        ).unwrap().is_empty());
     }
 
     #[test]
