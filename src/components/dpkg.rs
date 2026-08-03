@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -10,10 +11,11 @@ use cap_std_ext::cap_std::{
     fs::{Dir, File},
     time::SystemClock,
 };
-use debian_changelog::{ChangeLog, ParseError};
+use chrono::{DateTime, format::{ParseErrorKind}};
 use flate2::read::GzDecoder;
 use openssl::hash::{Hasher, MessageDigest};
 use indexmap::IndexMap;
+use regex::Regex;
 
 use crate::{
     components::{ComponentId, ComponentInfo, ComponentsRepo, FileMap},
@@ -81,6 +83,10 @@ const DPKG_CHANGELOG_FILENAMES: &[&str] = &[
 
 /// MD5 checksum of an empty/null file
 const EMPTY_FILE_MD5SUM: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+/// Matching pattern for the standard-compliant prefix of a Debian changelog header
+static CHANGELOG_FOOTER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ --.+>  (.+)$").unwrap());
 
 /// ComponentsRepo implementation for dpkg/deb-based systems.
 ///
@@ -216,13 +222,12 @@ impl DpkgRepo {
             let entry = components.entry(component_name.to_string());
             let component_id = ComponentId(entry.index());
 
-            let file_list = if pkg.has_installed_files() {
-                pkg.get_file_list(&diversions, canonicalizer)?
+            let (file_list, changelog_times) = if pkg.has_installed_files() {
+                (pkg.get_file_list(&diversions, canonicalizer)?, pkg.changelog_timestamps(rootfs)?)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
 
-            let changelog_times = pkg.changelog_timestamps(rootfs)?;
             let build_time = determine_build_timestamp(rootfs, &file_list)?
                 .unwrap_or(changelog_times.iter().next().map(|t| *t).unwrap_or(now));
             let stability = calculate_stability(&changelog_times, build_time, now);
@@ -462,24 +467,10 @@ impl DebPackage {
 
             match read_changelog_timestamps(GzDecoder::new(rootfs.open(&changelog_path)?))
                 .with_context(|| format!("Reading changelog file '{}'", changelog_path)) {
-                Ok(timestamps) => return Ok(timestamps),
-                Err(e) => {
-                    // always error if the changelog uses a Debian filename; there is no reason
-                    // these should be unparseable
-                    if changelog_path.file_name().map(
-                        |name| name.contains("Debian")
-                    ).unwrap_or(false) {
-                        return Err(e);
-                    }
-
-                    // if this file might not be a Debian-format changelog, then ignore parsing
-                    // errors, and just continue on to the next changelog candidate
-                    if e.chain().filter_map(
-                        |cause| cause.downcast_ref::<ParseError>()
-                    ).next().is_none() {
-                        return Err(e);
-                    }
+                Ok(timestamps) => if !timestamps.is_empty() {
+                    return Ok(timestamps)
                 },
+                Err(e) => return Err(e),
             }
         }
 
@@ -807,20 +798,76 @@ fn resolve_diversion<'a>(
 
 /// Returns a list of UNIX timestamps for every entry in the given Debian changelog file, sorted in
 /// reverse chronological order.
-fn read_changelog_timestamps(mut changelog_file: impl Read) -> Result<Vec<u64>> {
-    let mut changelog = String::new();
-    changelog_file.read_to_string(&mut changelog)?;
+///
+/// If the changelog is not in Debian format, this returns an empty list.
+fn read_changelog_timestamps(changelog: impl Read) -> Result<Vec<u64>> {
+    // There are changelog parsing libraries for Rust (in particular, `debian-changelog`), but they
+    // strictly validate changelogs against the spec, and will error on noncompliant changelogs in
+    // published packages. As we're only interested in the timestamps, we can simply filter for the
+    // Debian-format changelog footer on each line and extract its timestamp, ignoring all other
+    // input.
+    let mut timestamps: Vec<u64> = BufReader::new(changelog).lines()
+        .enumerate()
+        .filter_map(|(i, line)| match line {
+            // SAFETY: if CHANGELOG_FOOTER_RE is properly initialized, LazyLock::force() will never
+            // panic. If it is uninitalized, panicking here is reasonable.
+            Ok(line) => LazyLock::force(&CHANGELOG_FOOTER_RE)
+                .captures(&line)
+                .map(|caps| caps.get(1))
+                .flatten()
+                .map(|m| {
+                    let date_str = m.as_str().trim();
 
-    // trim trailing whitespace, some changelogs have whitespace on empty lines which causes the
-    // parser to fail
-    let changelog = changelog.lines().map(str::trim_end)
-        .fold(String::new(), |acc, line| acc + "\n" + line) + "\n";
-
-    let changelog: ChangeLog = changelog.parse()?;
-    let mut timestamps: Vec<u64> = changelog.iter()
-        .filter_map(|entry| entry.datetime())
-        .map(|datetime| datetime.timestamp().try_into().unwrap_or(0u64))
-        .collect();
+                    // Use a relaxed form of RFC2822 format
+                    DateTime::parse_from_str(date_str, "%A, %e %b %Y %T %z")
+                        .map(|d| Some(d))
+                        .or_else(|e| {
+                            if e.kind() == ParseErrorKind::Impossible {
+                                // trivally drop the day-of-week field in case it disagrees
+                                // if the impossible timestamp can't be repaired, then just skip it
+                                if let Some((_, no_weekday)) = date_str.split_once(char::is_whitespace) {
+                                    match DateTime::parse_from_str(
+                                        no_weekday,
+                                        "%e %b %Y %T %z"
+                                    ) {
+                                        Ok(d) => Ok(Some(d)),
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                timestamp = date_str,
+                                                "Ignoring impossible changelog timestamp",
+                                            );
+                                            Ok(None)
+                                        },
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        timestamp = date_str,
+                                        "Ignoring impossible changelog timestamp",
+                                    );
+                                    Ok(None)
+                                }
+                            } else {
+                                Err(anyhow::Error::from(e))
+                            }
+                        })
+                        .map(|date_opt| date_opt.map(|d| u64::try_from(d.timestamp()).unwrap_or(0u64)))
+                        .with_context(|| format!(
+                            "Error parsing changelog timestamp on line {}:\n\n  Input line: \"{}\"\n  Timestamp: \"{}\"\n",
+                            i + 1,
+                            line,
+                            date_str,
+                        ))
+                        .transpose()
+                })
+                .flatten(),
+            Err(e) => if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("UTF-8") {
+                tracing::warn!("Encountered changelog line with invalid UTF-8 content, skipping");
+                None
+            } else {
+                Some(Err(anyhow::Error::from(e)))
+            },
+        })
+        .collect::<Result<Vec<u64>>>()?;
 
     // This list _should_ already be sorted, but the spec makes no guarantees.
     // Pass it through a reverse-order sort to be sure -- in most cases, this will not modify the
@@ -1341,7 +1388,7 @@ mod tests {
     fn test_changelog_timestamps_no_debian_format() {
         let (_tempdir, rootfs) = get_temp_rootfs();
         let changelog_path = Utf8Path::new("usr/share/doc/chunkah")
-            .join(DPKG_CHANGELOG_FILENAMES[DPKG_CHANGELOG_FILENAMES.len() - 2]);
+            .join(DPKG_CHANGELOG_FILENAMES[0]);
 
         rootfs.create_dir_all(changelog_path.parent().unwrap()).unwrap();
 
@@ -1366,37 +1413,6 @@ mod tests {
         };
 
         assert!(pkg.changelog_timestamps(&rootfs).unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_changelog_timestamps_bad_debian_format() {
-        let (_tempdir, rootfs) = get_temp_rootfs();
-        let changelog_path = Utf8Path::new("usr/share/doc/chunkah")
-            .join(DPKG_CHANGELOG_FILENAMES[0]);
-
-        rootfs.create_dir_all(changelog_path.parent().unwrap()).unwrap();
-
-        {
-            // write something not in Debian format to a changelog file that must be in Debian
-            // format
-            let mut changelog = GzEncoder::new(
-                rootfs.create(changelog_path).unwrap(),
-                Compression::default()
-            );
-            changelog.write_all(b"   Not\n--a\n<Debian@changelog>\n").unwrap();
-        }
-
-        let pkg = DebPackage {
-            conffiles: HashMap::new(),
-            metadata: DebMetadata {
-                name: String::from("chunkah"),
-                architecture: Some(String::from("amd64")),
-                source: None,
-                status: DebStatus::Installed,
-            },
-        };
-
-        assert!(pkg.changelog_timestamps(&rootfs).is_err());
     }
 
     #[test]
