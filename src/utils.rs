@@ -13,7 +13,7 @@ use crate::components::{FileType, SECS_PER_DAY, STABILITY_LOOKBACK_DAYS, STABILI
 pub struct Canonicalizer<'a> {
     rootfs: &'a Dir,
     files: &'a crate::components::FileMap,
-    cache: HashMap<Utf8PathBuf, Utf8PathBuf>
+    cache: HashMap<Utf8PathBuf, Utf8PathBuf>,
 }
 
 impl<'a> Canonicalizer<'a> {
@@ -21,17 +21,12 @@ impl<'a> Canonicalizer<'a> {
         Self {
             rootfs,
             files,
-            cache: HashMap::new()
+            cache: HashMap::new(),
         }
     }
 
     pub fn canonicalize_parent_path(&mut self, path: impl AsRef<Utf8Path>) -> Result<Utf8PathBuf> {
-        canonicalize_parent_path(
-            &self.rootfs,
-            &self.files,
-            path.as_ref(),
-            &mut self.cache
-        )
+        canonicalize_parent_path(&self.rootfs, &self.files, path.as_ref(), &mut self.cache)
     }
 
     pub fn get_root(&self) -> &'a Dir {

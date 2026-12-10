@@ -11,10 +11,10 @@ use cap_std_ext::cap_std::{
     fs::{Dir, File},
     time::SystemClock,
 };
-use chrono::{DateTime, format::{ParseErrorKind}};
+use chrono::{DateTime, format::ParseErrorKind};
 use flate2::read::GzDecoder;
-use openssl::hash::{Hasher, MessageDigest};
 use indexmap::IndexMap;
+use openssl::hash::{Hasher, MessageDigest};
 use regex::Regex;
 
 use crate::{
@@ -75,11 +75,7 @@ const DPKG_INFO_CHECKSUMS_EXT: &str = "md5sums";
 /// - [Debian Policy Manual - 12.7 Changelog files and release notes](https://www.debian.org/doc/debian-policy/ch-docs.html#changelog-files-and-release-notes)
 /// - [Debian Policy Manual - 4.4 Debian changelog: `debian/changelog`](https://www.debian.org/doc/debian-policy/ch-source.html#debian-changelog-debian-changelog)
 /// - [Debian Developer Reference - 6.3.5 Supplementing changelogs with `NEWS.Debian` files](https://www.debian.org/doc/manuals/developers-reference/best-pkging-practices.html#supplementing-changelogs-with-news-debian-files)
-const DPKG_CHANGELOG_FILENAMES: &[&str] = &[
-    "changelog.Debian.gz",
-    "changelog.gz",
-    "NEWS.gz",
-];
+const DPKG_CHANGELOG_FILENAMES: &[&str] = &["changelog.Debian.gz", "changelog.gz", "NEWS.gz"];
 
 /// MD5 checksum of an empty/null file
 const EMPTY_FILE_MD5SUM: &str = "d41d8cd98f00b204e9800998ecf8427e";
@@ -118,7 +114,6 @@ struct DpkgFileDiversion {
     owner: Option<String>,
 }
 
-
 /// Helper Iterator for parsing control files.
 struct DebControlIterator<I>(I);
 
@@ -127,7 +122,8 @@ struct DebControlIterator<I>(I);
 /// See https://sources.debian.org/src/dpkg/1.23.7/lib/dpkg/dpkg-db.h#L178-L187
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum DebStatus {
-    #[default] NotInstalled,
+    #[default]
+    NotInstalled,
     ConfigFiles,
     HalfInstalled,
     Unpacked,
@@ -182,10 +178,7 @@ impl DpkgRepo {
             HashMap::new()
         };
 
-        let pkgs = Self::read_status(
-            rootfs.open(DPKG_STATUS_PATH)?,
-            &mut canonicalizer
-        )?;
+        let pkgs = Self::read_status(rootfs.open(DPKG_STATUS_PATH)?, &mut canonicalizer)?;
         Self::load_from_pkgs(pkgs, diversions, &mut canonicalizer, now).map(|repo| Some(repo))
     }
 
@@ -196,7 +189,10 @@ impl DpkgRepo {
         canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Vec<DebPackage>> {
         DebControlIterator(BufReader::new(status_file).lines())
-            .map(|res| res.map(|stanza| DebPackage::from_control(stanza, canonicalizer)).flatten())
+            .map(|res| {
+                res.map(|stanza| DebPackage::from_control(stanza, canonicalizer))
+                    .flatten()
+            })
             .collect()
     }
 
@@ -210,7 +206,7 @@ impl DpkgRepo {
         pkgs: Vec<DebPackage>,
         diversions: HashMap<Utf8PathBuf, DpkgFileDiversion>,
         canonicalizer: &mut Canonicalizer<'_>,
-        now: u64
+        now: u64,
     ) -> Result<Self> {
         let mut components: IndexMap<String, (u64, f64)> = IndexMap::new();
         let mut path_to_components: HashMap<Utf8PathBuf, Vec<ComponentId>> = HashMap::new();
@@ -223,7 +219,10 @@ impl DpkgRepo {
             let component_id = ComponentId(entry.index());
 
             let (file_list, changelog_times) = if pkg.has_installed_files() {
-                (pkg.get_file_list(&diversions, canonicalizer)?, pkg.changelog_timestamps(rootfs)?)
+                (
+                    pkg.get_file_list(&diversions, canonicalizer)?,
+                    pkg.changelog_timestamps(rootfs)?,
+                )
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -265,7 +264,7 @@ impl DpkgRepo {
                         stability = %existing_stability,
                         "Multiple DEB packages from same source component"
                     );
-                },
+                }
                 indexmap::map::Entry::Vacant(e) => {
                     tracing::trace!(component = %component_name, id=component_id.0, "deb component created");
                     e.insert((build_time, stability));
@@ -279,34 +278,46 @@ impl DpkgRepo {
                 &diversions,
             )?;
             for hash in orphan_hashes.into_iter() {
-                orphan_digest_to_components.entry(hash).or_default().push(component_id);
+                orphan_digest_to_components
+                    .entry(hash)
+                    .or_default()
+                    .push(component_id);
             }
 
             // Collect installed file paths
             for path in file_list.into_iter() {
-                path_to_components.entry(path).or_default().push(component_id);
+                path_to_components
+                    .entry(path)
+                    .or_default()
+                    .push(component_id);
             }
 
             // Collect configuration file paths
             for (path, checksum) in pkg.conffiles.into_iter() {
                 // only associate a config file with a package if its contents are exactly as
                 // shipped by the package
-                if rootfs.is_file(path.strip_prefix("/").unwrap_or(path.as_ref())) && compute_md5(
-                    canonicalizer.get_root(),
-                    &path
-                )? == checksum {
-                    path_to_components.entry(path).or_default().push(component_id);
+                if rootfs.is_file(path.strip_prefix("/").unwrap_or(path.as_ref()))
+                    && compute_md5(canonicalizer.get_root(), &path)? == checksum
+                {
+                    path_to_components
+                        .entry(path)
+                        .or_default()
+                        .push(component_id);
                 } else {
                     // mark the conffile's original checksum as orphaned in case it was moved
                     // elsewhere
-                    orphan_digest_to_components.entry(checksum).or_default().push(component_id);
+                    orphan_digest_to_components
+                        .entry(checksum)
+                        .or_default()
+                        .push(component_id);
                 }
             }
         }
 
         // Prune ambiguous entries from the orphan index
         let total_orphans = orphan_digest_to_components.len();
-        let orphan_digest_index: HashMap<String, ComponentId> = orphan_digest_to_components.into_iter()
+        let orphan_digest_index: HashMap<String, ComponentId> = orphan_digest_to_components
+            .into_iter()
             .filter_map(|(digest, ids)| {
                 let unique_ids: HashSet<ComponentId> = ids.into_iter().collect();
                 if unique_ids.len() > 1 {
@@ -344,12 +355,15 @@ impl DebPackage {
     ) -> Result<Self> {
         // diverted conffiles are specifically not supported by dpkg,
         // see end of https://www.debian.org/doc/debian-policy/ap-pkg-diversions.html
-        let conffiles = stanza.get(DPKG_FIELD_PKG_CONFFILES).unwrap_or(&String::new()).lines()
+        let conffiles = stanza
+            .get(DPKG_FIELD_PKG_CONFFILES)
+            .unwrap_or(&String::new())
+            .lines()
             .filter_map(|conffile| conffile.split_once(" ")) // ignore conffiles without checksums
-            .map(|(path_str, checksum)| canonicalize_file_path(
-                Utf8Path::new(&path_str),
-                canonicalizer
-            ).map(|path| (path, checksum.to_owned())))
+            .map(|(path_str, checksum)| {
+                canonicalize_file_path(Utf8Path::new(&path_str), canonicalizer)
+                    .map(|path| (path, checksum.to_owned()))
+            })
             .collect::<Result<HashMap<Utf8PathBuf, String>>>()?;
 
         let metadata = DebMetadata::try_from(stanza)?;
@@ -371,7 +385,10 @@ impl DebPackage {
     }
 
     fn architecture(&self) -> Option<&str> {
-        self.metadata.architecture.as_ref().map(|arch| arch.as_str())
+        self.metadata
+            .architecture
+            .as_ref()
+            .map(|arch| arch.as_str())
     }
 
     /// Convenience method for determining the component the package belongs to.
@@ -389,7 +406,7 @@ impl DebPackage {
     /// Determines if the package owns files installed on the filesystem, based on the package's
     /// installation state in the dpkg database.
     fn has_installed_files(&self) -> bool {
-       self.status() != DebStatus::ConfigFiles && self.status() != DebStatus::NotInstalled
+        self.status() != DebStatus::ConfigFiles && self.status() != DebStatus::NotInstalled
     }
 
     /// Returns a file handle to the requested package info file, if it exists.
@@ -397,22 +414,24 @@ impl DebPackage {
         let pkg_info_dir = Utf8Path::new(DPKG_INFO_PATH);
 
         if let Some(arch) = self.architecture() {
-            let pkg_info_filepath = pkg_info_dir.join(format!(
-                "{}:{}.{}",
-                self.name(),
-                arch,
-                info_file
-            ));
+            let pkg_info_filepath =
+                pkg_info_dir.join(format!("{}:{}.{}", self.name(), arch, info_file));
 
             if rootfs.is_file(&pkg_info_filepath) {
-                return rootfs.open(pkg_info_filepath).map(|f| Some(f)).map_err(anyhow::Error::from);
+                return rootfs
+                    .open(pkg_info_filepath)
+                    .map(|f| Some(f))
+                    .map_err(anyhow::Error::from);
             }
         }
 
         let pkg_info_filepath = pkg_info_dir.join(format!("{}.{}", self.name(), info_file));
 
         if rootfs.is_file(&pkg_info_filepath) {
-            rootfs.open(pkg_info_filepath).map(|f| Some(f)).map_err(anyhow::Error::from)
+            rootfs
+                .open(pkg_info_filepath)
+                .map(|f| Some(f))
+                .map_err(anyhow::Error::from)
         } else {
             Ok(None)
         }
@@ -423,21 +442,29 @@ impl DebPackage {
     fn get_file_list(
         &self,
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
-        canonicalizer: &mut Canonicalizer<'_>
+        canonicalizer: &mut Canonicalizer<'_>,
     ) -> Result<Vec<Utf8PathBuf>> {
-        if let Some(pkg_file_list) = self.get_pkg_info(canonicalizer.get_root(), DPKG_INFO_LIST_EXT)? {
+        if let Some(pkg_file_list) =
+            self.get_pkg_info(canonicalizer.get_root(), DPKG_INFO_LIST_EXT)?
+        {
             // exclude conffiles for the file listing, they are handled by a separate mechanism
-            read_file_list(pkg_file_list)?.into_iter()
+            read_file_list(pkg_file_list)?
+                .into_iter()
                 .filter(|path| !self.conffiles.contains_key(path.as_path()))
-                .map(|path| canonicalize_file_path(
-                    resolve_diversion(&path, diversions, self.name()),
-                    canonicalizer
-                ))
+                .map(|path| {
+                    canonicalize_file_path(
+                        resolve_diversion(&path, diversions, self.name()),
+                        canonicalizer,
+                    )
+                })
                 .collect()
         } else {
             if self.has_installed_files() {
                 // if we have reason to believe installed files exist, print a warning
-                tracing::warn!(package = self.name(), "Could not find file list for package, ignoring");
+                tracing::warn!(
+                    package = self.name(),
+                    "Could not find file list for package, ignoring"
+                );
             }
             Ok(Vec::new())
         }
@@ -466,10 +493,13 @@ impl DebPackage {
             }
 
             match read_changelog_timestamps(GzDecoder::new(rootfs.open(&changelog_path)?))
-                .with_context(|| format!("Reading changelog file '{}'", changelog_path)) {
-                Ok(timestamps) => if !timestamps.is_empty() {
-                    return Ok(timestamps)
-                },
+                .with_context(|| format!("Reading changelog file '{}'", changelog_path))
+            {
+                Ok(timestamps) => {
+                    if !timestamps.is_empty() {
+                        return Ok(timestamps);
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -491,44 +521,51 @@ impl DebPackage {
         files: &FileMap,
         diversions: &HashMap<Utf8PathBuf, DpkgFileDiversion>,
     ) -> Result<Vec<String>> {
-        self.get_pkg_info(rootfs, DPKG_INFO_CHECKSUMS_EXT)?.map(|md5sums_file| {
-            BufReader::new(md5sums_file).lines().filter_map(|line| match line {
-                Ok(line) => match line.split_once("  ") {
-                    Some((sum, path)) => {
-                        // make the path absolute if it is not
-                        let mut path: Cow<'_, Utf8Path> = Cow::from(Utf8Path::new(path));
-                        if !path.is_absolute() {
-                            path = Cow::Owned(Utf8Path::new("/").join(path));
-                        }
+        self.get_pkg_info(rootfs, DPKG_INFO_CHECKSUMS_EXT)?
+            .map(|md5sums_file| {
+                BufReader::new(md5sums_file)
+                    .lines()
+                    .filter_map(|line| match line {
+                        Ok(line) => match line.split_once("  ") {
+                            Some((sum, path)) => {
+                                // make the path absolute if it is not
+                                let mut path: Cow<'_, Utf8Path> = Cow::from(Utf8Path::new(path));
+                                if !path.is_absolute() {
+                                    path = Cow::Owned(Utf8Path::new("/").join(path));
+                                }
 
-                        // resolve any diversions in the path
-                        let path = resolve_diversion(path.as_ref(), diversions, self.name());
+                                // resolve any diversions in the path
+                                let path =
+                                    resolve_diversion(path.as_ref(), diversions, self.name());
 
-                        if files.contains_key(path) {
-                            // exclude paths that exist on the rootfs (not orphaned)
-                            None
-                        } else if sum == EMPTY_FILE_MD5SUM {
-                            // exclude empty files (determined by comparing the hash with the hash
-                            // of an empty file)
-                            None
-                        } else {
-                            Some(Ok(sum.to_string()))
-                        }
-                    },
-                    None => {
-                        // don't blow up the rechunker just because one line is formatted
-                        // improperly
-                        tracing::warn!(
-                            package = self.name(),
-                            "Invalid md5sum line for package: {}",
-                            line
-                        );
-                        None
-                    }
-                },
-                Err(e) => Some(Err(anyhow::Error::from(e))),
+                                if files.contains_key(path) {
+                                    // exclude paths that exist on the rootfs (not orphaned)
+                                    None
+                                } else if sum == EMPTY_FILE_MD5SUM {
+                                    // exclude empty files (determined by comparing the hash with the hash
+                                    // of an empty file)
+                                    None
+                                } else {
+                                    Some(Ok(sum.to_string()))
+                                }
+                            }
+                            None => {
+                                // don't blow up the rechunker just because one line is formatted
+                                // improperly
+                                tracing::warn!(
+                                    package = self.name(),
+                                    "Invalid md5sum line for package: {}",
+                                    line
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => Some(Err(anyhow::Error::from(e))),
+                    })
             })
-        }).into_iter().flatten().collect()
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -544,10 +581,12 @@ impl ComponentsRepo for DpkgRepo {
     fn strong_claims_for_path(
         &self,
         path: &Utf8Path,
-        _file_info: &super::FileInfo
+        _file_info: &super::FileInfo,
     ) -> Vec<ComponentId> {
         // Don't claim dpkg database paths -- let them fall into chunkah/unclaimed
-        if let Ok(rel_path) = path.strip_prefix("/") && rel_path.starts_with(DPKG_DB_PATH) {
+        if let Ok(rel_path) = path.strip_prefix("/")
+            && rel_path.starts_with(DPKG_DB_PATH)
+        {
             return Vec::new();
         }
 
@@ -561,7 +600,7 @@ impl ComponentsRepo for DpkgRepo {
         &self,
         rootfs: &Dir,
         path: &Utf8Path,
-        file_info: &super::FileInfo
+        file_info: &super::FileInfo,
     ) -> Result<Vec<ComponentId>> {
         // We can only match by digest if
         // a) there are digests to match against, and
@@ -570,8 +609,8 @@ impl ComponentsRepo for DpkgRepo {
             return Ok(Vec::new());
         }
 
-        let digest = compute_md5(rootfs, path)
-            .with_context(|| format!("hashing {path} for weak claim"))?;
+        let digest =
+            compute_md5(rootfs, path).with_context(|| format!("hashing {path} for weak claim"))?;
         if let Some(id) = self.orphan_digest_index.get(&digest) {
             // SAFETY: the id from orphan_digest_index comes from self.components itself
             tracing::trace!(
@@ -579,7 +618,7 @@ impl ComponentsRepo for DpkgRepo {
                 component = self.components.get_index(id.0).unwrap().0,
                 "reclaimed by digest"
             );
-            Ok(vec![ *id ])
+            Ok(vec![*id])
         } else {
             Ok(Vec::new())
         }
@@ -626,7 +665,10 @@ where
                         } else if !cur_field.is_empty() {
                             // SAFETY: cur_field is either empty or set to the value of a field name
                             // after it is inserted into the map
-                            stanza.get_mut(&cur_field).unwrap().push_str(&format!("\n{}", line));
+                            stanza
+                                .get_mut(&cur_field)
+                                .unwrap()
+                                .push_str(&format!("\n{}", line));
                         } else {
                             return Some(Err(anyhow::anyhow!(
                                 "Invalid Debian control syntax: leading whitespace without preceding field\nLine: {}",
@@ -644,9 +686,15 @@ where
                             )));
                         }
                     }
-                },
+                }
                 Some(Err(e)) => return Some(Err(anyhow::Error::from(e))),
-                None => return if stanza.is_empty() { None } else { Some(Ok(stanza)) },
+                None => {
+                    return if stanza.is_empty() {
+                        None
+                    } else {
+                        Some(Ok(stanza))
+                    };
+                }
             }
         }
     }
@@ -677,7 +725,8 @@ impl TryFrom<HashMap<String, String>> for DebMetadata {
     fn try_from(mut pp: HashMap<String, String>) -> Result<Self> {
         let mut metadata = DebMetadata::default();
 
-        metadata.name = pp.remove(DPKG_FIELD_PKG_NAME)
+        metadata.name = pp
+            .remove(DPKG_FIELD_PKG_NAME)
             .ok_or(anyhow::anyhow!("Database entry missing package name"))?;
 
         if let Some(arch) = pp.remove(DPKG_FIELD_PKG_ARCH) {
@@ -689,7 +738,8 @@ impl TryFrom<HashMap<String, String>> for DebMetadata {
         if let Some(raw_status) = pp.get(DPKG_FIELD_PKG_STATUS) {
             let mut status_parts = raw_status.rsplit(" ");
 
-            metadata.status = status_parts.next()
+            metadata.status = status_parts
+                .next()
                 .ok_or(anyhow::anyhow!(
                     "Package {} has invalid status field (missing configuration status)",
                     &metadata.name
@@ -700,10 +750,9 @@ impl TryFrom<HashMap<String, String>> for DebMetadata {
         }
 
         // Some packages lack the Source field, this is not an error condition
-        metadata.source = pp.get(DPKG_FIELD_PKG_SOURCE)
-            .map(|source| {
-                source.split_ascii_whitespace().next().map(str::to_owned)
-            }) // strip away version information
+        metadata.source = pp
+            .get(DPKG_FIELD_PKG_SOURCE)
+            .map(|source| source.split_ascii_whitespace().next().map(str::to_owned)) // strip away version information
             .flatten();
 
         Ok(metadata)
@@ -713,47 +762,54 @@ impl TryFrom<HashMap<String, String>> for DebMetadata {
 /// Determine if the given rootfs has a dpkg database
 fn has_dpkg_db(rootfs: &Dir) -> Result<bool> {
     for path in [DPKG_STATUS_PATH, DPKG_INFO_PATH] {
-        if rootfs.try_exists(path).with_context(|| format!("checking for {path}"))? {
+        if rootfs
+            .try_exists(path)
+            .with_context(|| format!("checking for {path}"))?
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-
 /// Reads a list of file paths from a file/byte stream source
 fn read_file_list(file_list: impl Read) -> Result<Vec<Utf8PathBuf>> {
     BufReader::new(file_list)
         .lines()
-        .map(|line_res| line_res
-            .map(|raw_path| Utf8PathBuf::from(raw_path))
-            .map_err(|e| anyhow::Error::from(e))
-        )
+        .map(|line_res| {
+            line_res
+                .map(|raw_path| Utf8PathBuf::from(raw_path))
+                .map_err(|e| anyhow::Error::from(e))
+        })
         .collect()
 }
 
 /// Reads a diversions file, mapping diverted file paths to their destination, and the package that
 /// diverted the file (if applicable).
-fn read_diversions(
-    diversion_file: impl Read
-) -> Result<HashMap<Utf8PathBuf, DpkgFileDiversion>> {
+fn read_diversions(diversion_file: impl Read) -> Result<HashMap<Utf8PathBuf, DpkgFileDiversion>> {
     let mut diversion_lines = BufReader::new(diversion_file).lines();
     let mut diversions = HashMap::new();
 
     while let Some(divert_from) = diversion_lines.next() {
         let divert_from = divert_from?;
-        let divert_to = diversion_lines.next()
+        let divert_to = diversion_lines
+            .next()
             .ok_or(anyhow::anyhow!("Unexpected EOF in diversion file"))??;
-        let divert_pkg = diversion_lines.next()
+        let divert_pkg = diversion_lines
+            .next()
             .ok_or(anyhow::anyhow!("Unexpected EOF in diversion file"))??;
 
         *diversions.entry(divert_from.into()).or_default() = DpkgFileDiversion {
             to: divert_to.into(),
-            owner: if divert_pkg != ":" { Some(divert_pkg) } else { None },
+            owner: if divert_pkg != ":" {
+                Some(divert_pkg)
+            } else {
+                None
+            },
         };
     }
 
-    return Ok(diversions)
+    return Ok(diversions);
 }
 
 /// Resolves a list of files to their canonical paths by resolving any diversions on the path (if
@@ -762,10 +818,13 @@ fn canonicalize_file_path(
     path: impl AsRef<Utf8Path>,
     canonicalizer: &mut Canonicalizer<'_>,
 ) -> Result<Utf8PathBuf> {
-    let canonical = canonicalizer.canonicalize_parent_path(path.as_ref())
+    let canonical = canonicalizer
+        .canonicalize_parent_path(path.as_ref())
         .with_context(|| format!("canonicalizing {}", path.as_ref()));
 
-    if let Ok(canonical) = &canonical && canonical != path.as_ref() {
+    if let Ok(canonical) = &canonical
+        && canonical != path.as_ref()
+    {
         tracing::trace!(original = %path.as_ref(), canonical = %canonical, "path canonicalized");
     }
 
@@ -891,15 +950,17 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Utf8Path>,
 {
-    pkg_files.into_iter()
+    pkg_files
+        .into_iter()
         .filter_map(|path| {
             let path = path.as_ref().strip_prefix("/").unwrap_or(path.as_ref());
             if rootfs.is_file(path) {
                 Some(
-                    rootfs.metadata(path)
+                    rootfs
+                        .metadata(path)
                         .map_err(anyhow::Error::from)
                         .map(|metadata| metadata.modified().map_err(anyhow::Error::from))
-                        .flatten()
+                        .flatten(),
                 )
             } else {
                 None
@@ -913,11 +974,16 @@ where
             } else {
                 Ordering::Greater
             }
-        }).map(|res| res.map(|t| {
-            t.duration_since(SystemClock::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .map_err(anyhow::Error::from)
-        }).flatten()).transpose()
+        })
+        .map(|res| {
+            res.map(|t| {
+                t.duration_since(SystemClock::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .map_err(anyhow::Error::from)
+            })
+            .flatten()
+        })
+        .transpose()
 }
 
 /// Compute the MD5 digest of a file in the rootfs
@@ -945,9 +1011,9 @@ mod tests {
     use flate2::{Compression, read::GzDecoder, write::GzEncoder};
     use tempfile::TempDir;
 
-    use crate::scan::Scanner;
-    use super::*;
     use super::super::{FileInfo, FileType};
+    use super::*;
+    use crate::scan::Scanner;
 
     fn get_temp_rootfs() -> (TempDir, Dir) {
         let tempdir = tempfile::tempdir().unwrap();
@@ -962,11 +1028,7 @@ mod tests {
             .join("fixtures")
             .join(fixture_name.unwrap_or("debian-trixie-dpkgdb.tar.gz"));
 
-        tar::Archive::new(
-            GzDecoder::new(
-                std::fs::File::open(fixture_path).unwrap()
-            )
-        )
+        tar::Archive::new(GzDecoder::new(std::fs::File::open(fixture_path).unwrap()))
     }
 
     fn unpack_fixture(fixture_name: Option<&str>) -> (TempDir, Dir) {
@@ -980,29 +1042,42 @@ mod tests {
         fixture_archive: &'a mut tar::Archive<GzDecoder<std::fs::File>>,
         path: impl AsRef<Path>,
     ) -> impl Read + 'a {
-        fixture_archive.entries().unwrap().filter(|res| if let Ok(entry) = res {
-            entry.path().unwrap() == path.as_ref()
-        } else {
-            true
-        }).next().unwrap().unwrap()
+        fixture_archive
+            .entries()
+            .unwrap()
+            .filter(|res| {
+                if let Ok(entry) = res {
+                    entry.path().unwrap() == path.as_ref()
+                } else {
+                    true
+                }
+            })
+            .next()
+            .unwrap()
+            .unwrap()
     }
 
     fn get_package_paragraph<I, S, E>(
         status: DebControlIterator<I>,
-        pkg_name: &str
+        pkg_name: &str,
     ) -> HashMap<String, String>
     where
         I: Iterator<Item = std::result::Result<S, E>>,
         S: AsRef<str>,
         E: std::error::Error + std::marker::Send + std::marker::Sync + 'static,
     {
-        status.filter(|pkg| pkg.as_ref().unwrap()
-            .get(DPKG_FIELD_PKG_NAME)
-            .map(|name| name == pkg_name)
-            .unwrap_or(false)
-        ).next().unwrap().unwrap()
+        status
+            .filter(|pkg| {
+                pkg.as_ref()
+                    .unwrap()
+                    .get(DPKG_FIELD_PKG_NAME)
+                    .map(|name| name == pkg_name)
+                    .unwrap_or(false)
+            })
+            .next()
+            .unwrap()
+            .unwrap()
     }
-
 
     fn populate_test_rootfs<'a, P: AsRef<Utf8Path>, I: IntoIterator<Item = P>>(
         rootfs: &'a Dir,
@@ -1015,8 +1090,8 @@ mod tests {
             FileInfo::from_metadata(
                 &rootfs.dir_metadata().unwrap(),
                 FileType::Directory,
-                Vec::new()
-            )
+                Vec::new(),
+            ),
         );
 
         for path in paths.into_iter() {
@@ -1027,7 +1102,7 @@ mod tests {
 
                 for ancestor in parent.ancestors() {
                     if ancestor.as_str().is_empty() {
-                        continue
+                        continue;
                     }
 
                     file_map.insert(
@@ -1035,8 +1110,8 @@ mod tests {
                         FileInfo::from_metadata(
                             &rootfs.open_dir(ancestor).unwrap().dir_metadata().unwrap(),
                             FileType::Directory,
-                            Vec::new()
-                        )
+                            Vec::new(),
+                        ),
                     );
                 }
             }
@@ -1044,11 +1119,7 @@ mod tests {
 
             file_map.insert(
                 Utf8Path::new("/").join(path),
-                FileInfo::from_metadata(
-                    &f.metadata().unwrap(),
-                    FileType::File,
-                    Vec::new()
-                )
+                FileInfo::from_metadata(&f.metadata().unwrap(), FileType::File, Vec::new()),
             );
         }
 
@@ -1058,10 +1129,13 @@ mod tests {
     #[test]
     fn test_read_dpkg_status() {
         let mut fixture_archive = fixture(None);
-        let mut pkgs = DebControlIterator(BufReader::new(get_fixture_file(
-            &mut fixture_archive,
-            "var/lib/dpkg/status"
-        )).lines());
+        let mut pkgs = DebControlIterator(
+            BufReader::new(get_fixture_file(
+                &mut fixture_archive,
+                "var/lib/dpkg/status",
+            ))
+            .lines(),
+        );
 
         // check the first two packages in the status file
         let parsed_pkg = pkgs.next().unwrap().unwrap();
@@ -1095,10 +1169,13 @@ mod tests {
     #[test]
     fn test_parse_deb_metadata() {
         let mut fixture_archive = fixture(None);
-        let mut pkgs = DebControlIterator(BufReader::new(get_fixture_file(
-            &mut fixture_archive,
-            "var/lib/dpkg/status"
-        )).lines());
+        let mut pkgs = DebControlIterator(
+            BufReader::new(get_fixture_file(
+                &mut fixture_archive,
+                "var/lib/dpkg/status",
+            ))
+            .lines(),
+        );
 
         let metadata = DebMetadata::try_from(pkgs.next().unwrap().unwrap()).unwrap();
         assert_eq!(metadata.name, "adduser");
@@ -1118,17 +1195,24 @@ mod tests {
         let metadata = DebMetadata::try_from(HashMap::new());
 
         assert!(metadata.is_err());
-        assert_eq!(metadata.unwrap_err().to_string(), "Database entry missing package name");
+        assert_eq!(
+            metadata.unwrap_err().to_string(),
+            "Database entry missing package name"
+        );
     }
 
     #[test]
     fn test_parse_deb_metadata_missing_arch() {
-        let metadata = DebMetadata::try_from(HashMap::from([
-            (String::from(DPKG_FIELD_PKG_NAME), String::from("chunkah")),
-        ]));
+        let metadata = DebMetadata::try_from(HashMap::from([(
+            String::from(DPKG_FIELD_PKG_NAME),
+            String::from("chunkah"),
+        )]));
 
         assert!(metadata.is_err());
-        assert_eq!(metadata.unwrap_err().to_string(), "Package chunkah missing architecture field");
+        assert_eq!(
+            metadata.unwrap_err().to_string(),
+            "Package chunkah missing architecture field"
+        );
     }
 
     #[test]
@@ -1139,7 +1223,10 @@ mod tests {
         ]));
 
         assert!(metadata.is_err());
-        assert_eq!(metadata.unwrap_err().to_string(), "Package chunkah missing status field");
+        assert_eq!(
+            metadata.unwrap_err().to_string(),
+            "Package chunkah missing status field"
+        );
     }
 
     #[test]
@@ -1164,9 +1251,13 @@ mod tests {
         let mut fixture_archive = fixture(None);
         let cron_daemon_common = get_package_paragraph(
             DebControlIterator(
-                BufReader::new(get_fixture_file(&mut fixture_archive, "var/lib/dpkg/status")).lines()
+                BufReader::new(get_fixture_file(
+                    &mut fixture_archive,
+                    "var/lib/dpkg/status",
+                ))
+                .lines(),
             ),
-            "cron-daemon-common"
+            "cron-daemon-common",
         );
 
         let pkg = DebPackage::from_control(cron_daemon_common, &mut canonicalizer).unwrap();
@@ -1215,7 +1306,11 @@ mod tests {
             },
         };
 
-        assert!(pkg.get_file_list(&HashMap::new(), &mut canonicalizer).unwrap().is_empty());
+        assert!(
+            pkg.get_file_list(&HashMap::new(), &mut canonicalizer)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1227,8 +1322,14 @@ mod tests {
         let mut vim_tiny_list = get_fixture_file(&mut fixture_archive, vim_tiny_list_path);
 
         // extract just a single file list from the archive
-        rootfs.create_dir_all(vim_tiny_list_path.parent().unwrap()).unwrap();
-        io::copy(&mut vim_tiny_list, &mut rootfs.create(vim_tiny_list_path).unwrap()).unwrap();
+        rootfs
+            .create_dir_all(vim_tiny_list_path.parent().unwrap())
+            .unwrap();
+        io::copy(
+            &mut vim_tiny_list,
+            &mut rootfs.create(vim_tiny_list_path).unwrap(),
+        )
+        .unwrap();
 
         // populate rootfs
         let files = vec![
@@ -1245,19 +1346,13 @@ mod tests {
             "/usr/share/vim/vim91/doc/tags",
         ];
         let mut file_map = FileMap::new();
-        let mut canonicalizer = populate_test_rootfs(
-            &rootfs,
-            &mut file_map,
-            files.as_slice()
-        );
+        let mut canonicalizer = populate_test_rootfs(&rootfs, &mut file_map, files.as_slice());
 
         let vim_tiny = DebPackage {
-            conffiles: HashMap::from([
-                (
-                    Utf8PathBuf::from("/etc/vim/vimrc.tiny"),
-                    String::from("2eef1685cce57398be3763940dbced84")
-                ),
-            ]),
+            conffiles: HashMap::from([(
+                Utf8PathBuf::from("/etc/vim/vimrc.tiny"),
+                String::from("2eef1685cce57398be3763940dbced84"),
+            )]),
             metadata: DebMetadata {
                 name: String::from("vim-tiny"),
                 architecture: Some(String::from("amd64")),
@@ -1267,8 +1362,11 @@ mod tests {
         };
 
         assert_eq!(
-            vim_tiny.get_file_list(&HashMap::new(), &mut canonicalizer).unwrap(),
-            file_map.keys()
+            vim_tiny
+                .get_file_list(&HashMap::new(), &mut canonicalizer)
+                .unwrap(),
+            file_map
+                .keys()
                 .filter(|path| !vim_tiny.conffiles.contains_key(path.as_path()))
                 .map(Utf8PathBuf::clone)
                 .collect::<Vec<Utf8PathBuf>>()
@@ -1284,8 +1382,14 @@ mod tests {
         let mut vim_tiny_list = get_fixture_file(&mut fixture_archive, vim_tiny_list_path);
 
         // extract just a single file list from the archive
-        rootfs.create_dir_all(vim_tiny_list_path.parent().unwrap()).unwrap();
-        io::copy(&mut vim_tiny_list, &mut rootfs.create(vim_tiny_list_path).unwrap()).unwrap();
+        rootfs
+            .create_dir_all(vim_tiny_list_path.parent().unwrap())
+            .unwrap();
+        io::copy(
+            &mut vim_tiny_list,
+            &mut rootfs.create(vim_tiny_list_path).unwrap(),
+        )
+        .unwrap();
 
         // populate rootfs
         let files = vec![
@@ -1302,19 +1406,13 @@ mod tests {
             "/usr/share/vim/vim91/doc/tags.vim-tiny",
         ];
         let mut file_map = FileMap::new();
-        let mut canonicalizer = populate_test_rootfs(
-            &rootfs,
-            &mut file_map,
-            &files,
-        );
+        let mut canonicalizer = populate_test_rootfs(&rootfs, &mut file_map, &files);
 
         let vim_tiny = DebPackage {
-            conffiles: HashMap::from([
-                (
-                    Utf8PathBuf::from("/etc/vim/vimrc.tiny"),
-                    String::from("2eef1685cce57398be3763940dbced84")
-                ),
-            ]),
+            conffiles: HashMap::from([(
+                Utf8PathBuf::from("/etc/vim/vimrc.tiny"),
+                String::from("2eef1685cce57398be3763940dbced84"),
+            )]),
             metadata: DebMetadata {
                 name: String::from("vim-tiny"),
                 architecture: Some(String::from("amd64")),
@@ -1340,8 +1438,11 @@ mod tests {
         ]);
 
         assert_eq!(
-            vim_tiny.get_file_list(&diversions, &mut canonicalizer).unwrap(),
-            file_map.keys()
+            vim_tiny
+                .get_file_list(&diversions, &mut canonicalizer)
+                .unwrap(),
+            file_map
+                .keys()
                 .filter(|path| !vim_tiny.conffiles.contains_key(path.as_path()))
                 .map(Utf8PathBuf::clone)
                 .collect::<Vec<Utf8PathBuf>>()
@@ -1387,19 +1488,23 @@ mod tests {
     #[test]
     fn test_changelog_timestamps_no_debian_format() {
         let (_tempdir, rootfs) = get_temp_rootfs();
-        let changelog_path = Utf8Path::new("usr/share/doc/chunkah")
-            .join(DPKG_CHANGELOG_FILENAMES[0]);
+        let changelog_path =
+            Utf8Path::new("usr/share/doc/chunkah").join(DPKG_CHANGELOG_FILENAMES[0]);
 
-        rootfs.create_dir_all(changelog_path.parent().unwrap()).unwrap();
+        rootfs
+            .create_dir_all(changelog_path.parent().unwrap())
+            .unwrap();
 
         {
             // write something not in Debian format to a changelog file that may not be in Debian
             // format
             let mut changelog = GzEncoder::new(
                 rootfs.create(changelog_path).unwrap(),
-                Compression::default()
+                Compression::default(),
             );
-            changelog.write_all(b"   Not\n--a\n<Debian@changelog>\n").unwrap();
+            changelog
+                .write_all(b"   Not\n--a\n<Debian@changelog>\n")
+                .unwrap();
         }
 
         let pkg = DebPackage {
@@ -1422,10 +1527,11 @@ mod tests {
             conffiles: HashMap::new(),
             metadata: DebMetadata::try_from(get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
-                "sed"
-            )).unwrap(),
+                "sed",
+            ))
+            .unwrap(),
         };
 
         let timestamps = sed.changelog_timestamps(&rootfs).unwrap();
@@ -1435,13 +1541,7 @@ mod tests {
         //       usr/share/doc/sed/changelog.Debian.gz \
         //     | gunzip -c - | grep -E '^ --' | sed 's/^.\+>  //' \
         //     | xargs -n 1 -d '\n' date +%s -d | sort -nr
-        let expected_timestamps = vec![
-            1776757665,
-            1704152234,
-            1672948525,
-            1671626670,
-            1630414513,
-        ];
+        let expected_timestamps = vec![1776757665, 1704152234, 1672948525, 1671626670, 1630414513];
 
         assert_eq!(timestamps, expected_timestamps);
     }
@@ -1453,48 +1553,20 @@ mod tests {
             conffiles: HashMap::new(), // there are conffiles for adduser but this test doesn't care
             metadata: DebMetadata::try_from(get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
-                "adduser"
-            )).unwrap(),
+                "adduser",
+            ))
+            .unwrap(),
         };
 
         let timestamps = adduser.changelog_timestamps(&rootfs).unwrap();
         let expected_timestamps = vec![
-            1746555946,
-            1746189596,
-            1743168067,
-            1742636454,
-            1742622713,
-            1742566410,
-            1742476886,
-            1741444082,
-            1741118233,
-            1741027103,
-            1740473987,
-            1740258695,
-            1740207380,
-            1740085317,
-            1730485194,
-            1687893743,
-            1687891681,
-            1687612928,
-            1685030075,
-            1684272432,
-            1678308342,
-            1675768116,
-            1671984691,
-            1662407878,
-            1661283601,
-            1661110929,
-            1660051197,
-            1658822272,
-            1658519445,
-            1658383813,
-            1657737000,
-            1647264060,
-            1646516097,
-            1646303770,
+            1746555946, 1746189596, 1743168067, 1742636454, 1742622713, 1742566410, 1742476886,
+            1741444082, 1741118233, 1741027103, 1740473987, 1740258695, 1740207380, 1740085317,
+            1730485194, 1687893743, 1687891681, 1687612928, 1685030075, 1684272432, 1678308342,
+            1675768116, 1671984691, 1662407878, 1661283601, 1661110929, 1660051197, 1658822272,
+            1658519445, 1658383813, 1657737000, 1647264060, 1646516097, 1646303770,
         ];
 
         assert_eq!(timestamps, expected_timestamps);
@@ -1507,23 +1579,29 @@ mod tests {
             conffiles: HashMap::new(),
             metadata: DebMetadata::try_from(get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
-                "whiptail"
-            )).unwrap(),
+                "whiptail",
+            ))
+            .unwrap(),
         };
 
         // delete everything but NEWS.gz from the directory to force it to take precedence
-        rootfs.open_dir("usr/share/doc/whiptail").unwrap().entries().unwrap()
-            .filter(|entry|
-                entry.as_ref().map(|e| e.file_name() != OsStr::new("NEWS.gz")).unwrap_or(true)
-            )
+        rootfs
+            .open_dir("usr/share/doc/whiptail")
+            .unwrap()
+            .entries()
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map(|e| e.file_name() != OsStr::new("NEWS.gz"))
+                    .unwrap_or(true)
+            })
             .for_each(|entry| entry.unwrap().remove_file().unwrap());
 
         let timestamps = sensible_utils.changelog_timestamps(&rootfs).unwrap();
-        let expected_timestamps = vec![
-            1521464842,
-        ];
+        let expected_timestamps = vec![1521464842];
 
         assert_eq!(timestamps, expected_timestamps);
     }
@@ -1554,18 +1632,20 @@ mod tests {
         let vim_tiny = DebPackage::from_control(
             get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
                 "vim-tiny",
             ),
             &mut canonicalizer,
-        ).unwrap();
+        )
+        .unwrap();
 
-        assert!(vim_tiny.get_orphan_hashes(
-            &rootfs,
-            &file_map,
-            &HashMap::new(),
-        ).unwrap().is_empty());
+        assert!(
+            vim_tiny
+                .get_orphan_hashes(&rootfs, &file_map, &HashMap::new(),)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1591,17 +1671,23 @@ mod tests {
         let vim_tiny = DebPackage::from_control(
             get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
                 "vim-tiny",
             ),
             &mut canonicalizer,
-        ).unwrap();
+        )
+        .unwrap();
 
-        let orphans = vim_tiny.get_orphan_hashes(&rootfs, &file_map, &HashMap::new()).unwrap();
+        let orphans = vim_tiny
+            .get_orphan_hashes(&rootfs, &file_map, &HashMap::new())
+            .unwrap();
 
         assert_eq!(
-            orphans.iter().map(|s| s.as_str()).collect::<HashSet<&str>>(),
+            orphans
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<HashSet<&str>>(),
             HashSet::from([
                 "43263a985cd7e3073ebf89ee0ee045f2", // /usr/share/vim/vim91/doc/README.Debian
                 "50187ea43bfb3b7859ae6b966a1c64bc", // /usr/share/vim/vim91/doc/help.txt
@@ -1620,17 +1706,23 @@ mod tests {
         let vim_tiny = DebPackage::from_control(
             get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
                 "vim-tiny",
             ),
             &mut canonicalizer,
-        ).unwrap();
+        )
+        .unwrap();
 
-        let orphans = vim_tiny.get_orphan_hashes(&rootfs, &file_map, &HashMap::new()).unwrap();
+        let orphans = vim_tiny
+            .get_orphan_hashes(&rootfs, &file_map, &HashMap::new())
+            .unwrap();
 
         assert_eq!(
-            orphans.iter().map(|s| s.as_str()).collect::<HashSet<&str>>(),
+            orphans
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<HashSet<&str>>(),
             HashSet::from([
                 "77a993456b401b9e191c82cf54d1524a", // /usr/bin/vim.tiny
                 "8fca4b35618057e97c517350bc623d82", // /usr/share/bug/vim-tiny/presubj
@@ -1672,33 +1764,39 @@ mod tests {
         let vim_tiny = DebPackage::from_control(
             get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
                 "vim-tiny",
             ),
             &mut canonicalizer,
-        ).unwrap();
+        )
+        .unwrap();
 
-        assert!(vim_tiny.get_orphan_hashes(
-            &rootfs,
-            &file_map,
-            &HashMap::from([
-                (
-                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
-                    DpkgFileDiversion {
-                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-tiny"),
-                        owner: Some(String::from("vim-runtime")),
-                    },
-                ),
-                (
-                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
-                    DpkgFileDiversion {
-                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-tiny"),
-                        owner: Some(String::from("vim-runtime")),
-                    },
-                ),
-            ]),
-        ).unwrap().is_empty());
+        assert!(
+            vim_tiny
+                .get_orphan_hashes(
+                    &rootfs,
+                    &file_map,
+                    &HashMap::from([
+                        (
+                            Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
+                            DpkgFileDiversion {
+                                to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-tiny"),
+                                owner: Some(String::from("vim-runtime")),
+                            },
+                        ),
+                        (
+                            Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
+                            DpkgFileDiversion {
+                                to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-tiny"),
+                                owner: Some(String::from("vim-runtime")),
+                            },
+                        ),
+                    ]),
+                )
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1727,33 +1825,41 @@ mod tests {
         let vim_tiny = DebPackage::from_control(
             get_package_paragraph(
                 DebControlIterator(
-                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines()
+                    BufReader::new(rootfs.open("var/lib/dpkg/status").unwrap()).lines(),
                 ),
                 "vim-tiny",
             ),
             &mut canonicalizer,
-        ).unwrap();
+        )
+        .unwrap();
 
-        assert!(vim_tiny.get_orphan_hashes(
-            &rootfs,
-            &file_map,
-            &HashMap::from([
-                (
-                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
-                    DpkgFileDiversion {
-                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt.vim-runtime"),
-                        owner: Some(String::from("vim-tiny")),
-                    },
-                ),
-                (
-                    Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
-                    DpkgFileDiversion {
-                        to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-runtime"),
-                        owner: Some(String::from("vim-tiny")),
-                    },
-                ),
-            ]),
-        ).unwrap().is_empty());
+        assert!(
+            vim_tiny
+                .get_orphan_hashes(
+                    &rootfs,
+                    &file_map,
+                    &HashMap::from([
+                        (
+                            Utf8PathBuf::from("/usr/share/vim/vim91/doc/help.txt"),
+                            DpkgFileDiversion {
+                                to: Utf8PathBuf::from(
+                                    "/usr/share/vim/vim91/doc/help.txt.vim-runtime"
+                                ),
+                                owner: Some(String::from("vim-tiny")),
+                            },
+                        ),
+                        (
+                            Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags"),
+                            DpkgFileDiversion {
+                                to: Utf8PathBuf::from("/usr/share/vim/vim91/doc/tags.vim-runtime"),
+                                owner: Some(String::from("vim-tiny")),
+                            },
+                        ),
+                    ]),
+                )
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1783,7 +1889,10 @@ mod tests {
             Utf8Path::new("/usr/lib/apt/apt-helper"),
             &FileInfo::dummy(FileType::File),
         );
-        assert!(!claims.is_empty(), "/usr/lib/apt/apt-helper should be claimed");
+        assert!(
+            !claims.is_empty(),
+            "/usr/lib/apt/apt-helper should be claimed"
+        );
         assert_eq!(repo.component_info(claims[0]).name, "apt");
     }
 
@@ -1791,43 +1900,47 @@ mod tests {
     fn test_weak_claims_for_path() {
         let (_tempdir, rootfs) = get_temp_rootfs();
 
-        let pkgs = vec![
-            DebPackage {
-                conffiles: HashMap::new(),
-                metadata: DebMetadata {
-                    name: String::from("bash"),
-                    architecture: Some(String::from("amd64")),
-                    source: Some(String::from("bash")),
-                    status: DebStatus::Installed,
-                },
+        let pkgs = vec![DebPackage {
+            conffiles: HashMap::new(),
+            metadata: DebMetadata {
+                name: String::from("bash"),
+                architecture: Some(String::from("amd64")),
+                source: Some(String::from("bash")),
+                status: DebStatus::Installed,
             },
-        ];
+        }];
 
         // Write a file at a "moved" path. The rootfs has no /usr/bin/bash, so that file in the
         // package's file list is orphaned. The file's recorded digest is written out to match the
         // digest of the "moved" file so the bash component reclaims it.
         let moved_path = Utf8Path::new("/moved/bash");
-        rootfs.create_dir_all(moved_path.parent().unwrap().strip_prefix("/").unwrap()).unwrap();
+        rootfs
+            .create_dir_all(moved_path.parent().unwrap().strip_prefix("/").unwrap())
+            .unwrap();
         let content = "x".repeat(1024);
-        rootfs.write(moved_path.strip_prefix("/").unwrap(), &content).unwrap();
+        rootfs
+            .write(moved_path.strip_prefix("/").unwrap(), &content)
+            .unwrap();
         let digest = compute_md5(&rootfs, moved_path).unwrap();
 
         rootfs.create_dir_all("var/lib/dpkg/info").unwrap();
-        rootfs.write("var/lib/dpkg/info/bash.list", "/usr/bin/bash").unwrap();
-        rootfs.write(
-            "var/lib/dpkg/info/bash.md5sums",
-            format!("{}  usr/bin/bash", digest)
-        ).unwrap();
+        rootfs
+            .write("var/lib/dpkg/info/bash.list", "/usr/bin/bash")
+            .unwrap();
+        rootfs
+            .write(
+                "var/lib/dpkg/info/bash.md5sums",
+                format!("{}  usr/bin/bash", digest),
+            )
+            .unwrap();
 
         let files = Scanner::new(&rootfs).scan().unwrap();
         let mut canonicalizer = Canonicalizer::new(&rootfs, &files);
         let repo = DpkgRepo::load_from_pkgs(pkgs, HashMap::new(), &mut canonicalizer, 0).unwrap();
 
-        let claims = repo.weak_claims_for_path(
-            &rootfs,
-            moved_path,
-            &files[moved_path],
-        ).unwrap();
+        let claims = repo
+            .weak_claims_for_path(&rootfs, moved_path, &files[moved_path])
+            .unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(repo.component_info(claims[0]).name, "bash");
     }
@@ -1861,33 +1974,45 @@ mod tests {
         // digest. (/usr/bin/bash from bash and /usr/lib/x86_64-linux-gnu/libc.so.6 from glibc)
         let ambiguous_path = Utf8Path::new("/data.bin");
         let content = "x.".repeat(1024);
-        rootfs.write(ambiguous_path.strip_prefix("/").unwrap(), &content).unwrap();
+        rootfs
+            .write(ambiguous_path.strip_prefix("/").unwrap(), &content)
+            .unwrap();
         let digest = compute_md5(&rootfs, ambiguous_path).unwrap();
 
         rootfs.create_dir_all("var/lib/dpkg/info").unwrap();
-        rootfs.write("var/lib/dpkg/info/bash.list", "/usr/bin/bash").unwrap();
-        rootfs.write(
-            "var/lib/dpkg/info/bash.md5sums",
-            format!("{}  usr/bin/bash", digest)
-        ).unwrap();
-        rootfs.write(
-            "var/lib/dpkg/info/libc6:amd64.list",
-            "/usr/lib/x86_64-linux-gnu/libc.so.6"
-        ).unwrap();
-        rootfs.write(
-            "var/lib/dpkg/info/libc6:amd64.md5sums",
-            format!("{}  usr/lib/x86_64-linux-gnu/libc.so.6", digest)
-        ).unwrap();
+        rootfs
+            .write("var/lib/dpkg/info/bash.list", "/usr/bin/bash")
+            .unwrap();
+        rootfs
+            .write(
+                "var/lib/dpkg/info/bash.md5sums",
+                format!("{}  usr/bin/bash", digest),
+            )
+            .unwrap();
+        rootfs
+            .write(
+                "var/lib/dpkg/info/libc6:amd64.list",
+                "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            )
+            .unwrap();
+        rootfs
+            .write(
+                "var/lib/dpkg/info/libc6:amd64.md5sums",
+                format!("{}  usr/lib/x86_64-linux-gnu/libc.so.6", digest),
+            )
+            .unwrap();
 
         let files = Scanner::new(&rootfs).scan().unwrap();
         let mut canonicalizer = Canonicalizer::new(&rootfs, &files);
         let repo = DpkgRepo::load_from_pkgs(pkgs, HashMap::new(), &mut canonicalizer, 0).unwrap();
 
-        let claims = repo.weak_claims_for_path(
-            &rootfs,
-            ambiguous_path,
-            &files[Utf8Path::new(ambiguous_path)],
-        ).unwrap();
+        let claims = repo
+            .weak_claims_for_path(
+                &rootfs,
+                ambiguous_path,
+                &files[Utf8Path::new(ambiguous_path)],
+            )
+            .unwrap();
         assert!(claims.is_empty(), "ambiguous digest should not be claimed");
     }
 
@@ -2009,8 +2134,9 @@ mod tests {
         let mut fixture_archive = fixture(None);
         let diversions = read_diversions(get_fixture_file(
             &mut fixture_archive,
-            "var/lib/dpkg/diversions"
-        )).unwrap();
+            "var/lib/dpkg/diversions",
+        ))
+        .unwrap();
         assert_eq!(diversions, expected_diversions);
     }
 
@@ -2036,16 +2162,22 @@ mod tests {
         let resolved = resolve_diversion(
             Utf8Path::new("/usr/share/vim/vim91/doc/help.txt"),
             &diversions,
-            "vim-tiny"
+            "vim-tiny",
         );
-        assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/help.txt.vim-tiny"));
+        assert_eq!(
+            resolved,
+            Utf8Path::new("/usr/share/vim/vim91/doc/help.txt.vim-tiny")
+        );
 
         let resolved = resolve_diversion(
             Utf8Path::new("/usr/share/vim/vim91/doc/tags"),
             &diversions,
-            "vim-tiny"
+            "vim-tiny",
         );
-        assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/tags.vim-tiny"));
+        assert_eq!(
+            resolved,
+            Utf8Path::new("/usr/share/vim/vim91/doc/tags.vim-tiny")
+        );
     }
 
     #[test]
@@ -2070,55 +2202,47 @@ mod tests {
         let resolved = resolve_diversion(
             Utf8Path::new("/usr/share/vim/vim91/doc/help.txt"),
             &diversions,
-            "vim-runtime"
+            "vim-runtime",
         );
         assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/help.txt"));
 
         let resolved = resolve_diversion(
             Utf8Path::new("/usr/share/vim/vim91/doc/tags"),
             &diversions,
-            "vim-runtime"
+            "vim-runtime",
         );
         assert_eq!(resolved, Utf8Path::new("/usr/share/vim/vim91/doc/tags"));
     }
 
     #[test]
     fn resolve_diversion_local_diversion() {
-        let diversions = HashMap::from([
-            (
-                Utf8PathBuf::from("/usr/sbin/grub-install"),
-                DpkgFileDiversion {
-                    to: Utf8PathBuf::from("/usr/sbin/grub-install.distrib"),
-                    owner: None,
-                },
-            ),
-        ]);
+        let diversions = HashMap::from([(
+            Utf8PathBuf::from("/usr/sbin/grub-install"),
+            DpkgFileDiversion {
+                to: Utf8PathBuf::from("/usr/sbin/grub-install.distrib"),
+                owner: None,
+            },
+        )]);
 
         let resolved = resolve_diversion(
             Utf8Path::new("/usr/sbin/grub-install"),
             &diversions,
-            "grub2-common"
+            "grub2-common",
         );
         assert_eq!(resolved, Utf8Path::new("/usr/sbin/grub-install.distrib"));
     }
 
     #[test]
     fn resolve_diversion_not_diverted() {
-        let diversions = HashMap::from([
-            (
-                Utf8PathBuf::from("/usr/sbin/grub-install"),
-                DpkgFileDiversion {
-                    to: Utf8PathBuf::from("/usr/sbin/grub-install.distrib"),
-                    owner: None,
-                },
-            ),
-        ]);
+        let diversions = HashMap::from([(
+            Utf8PathBuf::from("/usr/sbin/grub-install"),
+            DpkgFileDiversion {
+                to: Utf8PathBuf::from("/usr/sbin/grub-install.distrib"),
+                owner: None,
+            },
+        )]);
 
-        let resolved = resolve_diversion(
-            Utf8Path::new("/usr/bin/bash"),
-            &diversions,
-            "bash"
-        );
+        let resolved = resolve_diversion(Utf8Path::new("/usr/bin/bash"), &diversions, "bash");
         assert_eq!(resolved, Utf8Path::new("/usr/bin/bash"));
     }
 
@@ -2127,18 +2251,12 @@ mod tests {
         let mut fixture_archive = fixture(None);
         let gzip_changelog = GzDecoder::new(get_fixture_file(
             &mut fixture_archive,
-            "usr/share/doc/gzip/changelog.Debian.gz"
+            "usr/share/doc/gzip/changelog.Debian.gz",
         ));
 
         let timestamps = read_changelog_timestamps(gzip_changelog).unwrap();
         let expected_timestamps = vec![
-            1737087524,
-            1732966337,
-            1710003898,
-            1649557346,
-            1614727816,
-            1614391912,
-            1584637306,
+            1737087524, 1732966337, 1710003898, 1649557346, 1614727816, 1614391912, 1584637306,
             1582667788,
         ];
 
@@ -2151,15 +2269,12 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests")
                 .join("fixtures")
-                .join("changelog.disordered.Debian")
-        ).unwrap();
+                .join("changelog.disordered.Debian"),
+        )
+        .unwrap();
 
         let timestamps = read_changelog_timestamps(disordered_changelog).unwrap();
-        let expected_timestamps = vec![
-            1780933147,
-            1777900699,
-            1776914909,
-        ];
+        let expected_timestamps = vec![1780933147, 1777900699, 1776914909];
 
         assert_eq!(timestamps, expected_timestamps);
     }
@@ -2183,7 +2298,9 @@ mod tests {
                 "/usr/bin/chunkah",
                 "/usr/lib/chunkah/test.file",
                 "/usr/share/doc/chunkah/changelog.Debian.gz",
-            ].iter().map(Utf8Path::new),
+            ]
+            .iter()
+            .map(Utf8Path::new),
         );
         assert!(build_timestamp.is_ok());
         assert_eq!(build_timestamp.unwrap(), None);
@@ -2197,18 +2314,27 @@ mod tests {
             "/usr/bin/chunkah",
             "/usr/lib/chunkah/test.file",
             "/usr/share/doc/chunkah/changelog.Debian.gz",
-        ].iter().map(Utf8PathBuf::from).collect();
+        ]
+        .iter()
+        .map(Utf8PathBuf::from)
+        .collect();
 
         let file_mod_time_delta = Duration::from_hours(168); // 1 week
         let mut cur_modification_time = SystemTime::now() - file_mod_time_delta;
         let newest_modification_time = cur_modification_time
-            .duration_since(SystemTime::UNIX_EPOCH).unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
             .as_secs();
 
         for path in paths.iter() {
             let path = path.strip_prefix("/").unwrap_or(path);
             rootfs.create_dir_all(path.parent().unwrap()).unwrap();
-            rootfs.create(path).unwrap().into_std().set_modified(cur_modification_time).unwrap();
+            rootfs
+                .create(path)
+                .unwrap()
+                .into_std()
+                .set_modified(cur_modification_time)
+                .unwrap();
             cur_modification_time -= file_mod_time_delta;
         }
 
@@ -2225,12 +2351,16 @@ mod tests {
             "/usr/bin/chunkah",
             "/usr/lib/chunkah/test.file",
             "/usr/share/doc/chunkah/changelog.Debian.gz",
-        ].iter().map(Utf8PathBuf::from).collect();
+        ]
+        .iter()
+        .map(Utf8PathBuf::from)
+        .collect();
 
         let file_mod_time_delta = Duration::from_hours(168); // 1 week
         let mut cur_modification_time = SystemTime::now() - file_mod_time_delta;
         let newest_modification_time = (cur_modification_time - file_mod_time_delta)
-            .duration_since(SystemTime::UNIX_EPOCH).unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
             .as_secs();
 
         for path in paths.iter() {
@@ -2238,7 +2368,12 @@ mod tests {
             if path.extension().is_some() {
                 let path = path.strip_prefix("/").unwrap_or(path);
                 rootfs.create_dir_all(path.parent().unwrap()).unwrap();
-                rootfs.create(path).unwrap().into_std().set_modified(cur_modification_time).unwrap();
+                rootfs
+                    .create(path)
+                    .unwrap()
+                    .into_std()
+                    .set_modified(cur_modification_time)
+                    .unwrap();
             }
             cur_modification_time -= file_mod_time_delta;
         }
