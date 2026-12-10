@@ -80,7 +80,7 @@ const DPKG_CHANGELOG_FILENAMES: &[&str] = &["changelog.Debian.gz", "changelog.gz
 /// MD5 checksum of an empty/null file
 const EMPTY_FILE_MD5SUM: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
-/// Matching pattern for the standard-compliant prefix of a Debian changelog header
+/// Matching pattern for the standard-compliant prefix of a Debian changelog footer
 static CHANGELOG_FOOTER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^ --.+>  (.+)$").unwrap());
 
