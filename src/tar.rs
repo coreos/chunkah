@@ -78,8 +78,10 @@ pub fn create_layer(
 /// Build a tar layer from a list of files and return the completed layer.
 ///
 /// Parent directories are automatically created as needed using metadata from
-/// the files map. This uses a stack-based approach that leverages the sorted order
-/// of the input BTreeMap for efficiency.
+/// the files map. Parents missing from the map take their metadata from the
+/// rootfs, except that their mtime is `mtime_clamp`. This uses a stack-based
+/// approach that leverages the sorted order of the input BTreeMap for
+/// efficiency.
 pub fn write_files_to_tar<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     rootfs: &Dir,
@@ -112,8 +114,6 @@ pub fn write_files_to_tar<W: Write>(
         // Write ancestors in reverse order (shallowest first) and push to stack
         for ancestor in ancestors.into_iter().rev() {
             let ancestor_path = Utf8PathBuf::from(ancestor);
-            // XXX: somehow reuse existing FileInfos for that dir, which may
-            // live in other components
             let ancestor_info = if let Some(info) = files.get(&ancestor_path) {
                 info.clone()
             } else {
@@ -123,7 +123,13 @@ pub fn write_files_to_tar<W: Write>(
                     .with_context(|| format!("getting metadata for {}", ancestor))?;
                 let xattrs = crate::scan::read_xattrs(rootfs, rel_path.as_str())
                     .with_context(|| format!("reading xattrs for {}", ancestor))?;
-                FileInfo::from_metadata(&metadata, FileType::Directory, xattrs)
+                let mut info = FileInfo::from_metadata(&metadata, FileType::Directory, xattrs);
+                // This directory isn't part of this component (it's usually
+                // shared with others, e.g. /usr/lib), so its rootfs mtime says
+                // nothing about this component. Use the clamp so that changes
+                // to it don't change this layer's digest.
+                info.mtime = mtime_clamp;
+                info
             };
             tracing::trace!(path = %ancestor, "writing parent directory");
             write_dir_entry(tar_builder, ancestor, mtime_clamp, &ancestor_info)
@@ -560,6 +566,90 @@ mod tests {
         assert!(a_pos < ab_pos, "a/ should come before a/b/");
         assert!(ab_pos < abc_pos, "a/b/ should come before a/b/c/");
         assert!(abc_pos < file_pos, "a/b/c/ should come before a/b/c/file");
+    }
+
+    #[test]
+    fn test_write_files_to_tar_parent_dir_mtime() {
+        use crate::components::{ComponentsRepos, UNCLAIMED_COMPONENT};
+
+        const CLAMP: u64 = 1000;
+        const FILE_MTIME: u64 = 100;
+        // (rootfs dir mtime, dir in the component's files, current time if
+        // there is no reproducible clamp, expected tar mtime)
+        let cases = [
+            (500, false, None, CLAMP),
+            (2000, false, None, CLAMP),
+            (500, true, None, 500),
+            (2000, true, None, CLAMP),
+            (500, false, Some(10_000), FILE_MTIME),
+            (2000, false, Some(20_000), FILE_MTIME),
+        ];
+        let mut implied_outputs: HashMap<bool, Vec<Vec<u8>>> = HashMap::new();
+        for (dir_mtime, owned, now, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let rootfs = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+            rootfs.create_dir("a").unwrap();
+            rootfs.write("a/file", "content").unwrap();
+            let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(dir_mtime);
+            rootfs
+                .open("a")
+                .unwrap()
+                .into_std()
+                .set_modified(mtime)
+                .unwrap();
+
+            let mut files = crate::scan::Scanner::new(&rootfs).scan().unwrap();
+            if !owned {
+                files.remove(&Utf8PathBuf::from("/a"));
+            }
+            files.get_mut(&Utf8PathBuf::from("/a/file")).unwrap().mtime = FILE_MTIME;
+            // without a reproducible clamp, the files end up unclaimed
+            let mtime_clamp = match now {
+                None => CLAMP,
+                Some(now) => {
+                    let mut components = ComponentsRepos::load(&rootfs, &files, now)
+                        .unwrap()
+                        .default_mtime_clamp_is_now(true)
+                        .into_components(&rootfs, files)
+                        .unwrap();
+                    let component = components.remove(UNCLAIMED_COMPONENT).unwrap();
+                    files = component.files;
+                    component.mtime_clamp
+                }
+            };
+
+            let mut output = Vec::new();
+            {
+                let mut tar_builder = tar::Builder::new(&mut output);
+                write_files_to_tar(&mut tar_builder, &rootfs, &files, mtime_clamp).unwrap();
+                tar_builder.finish().unwrap();
+            }
+            let mut archive = tar::Archive::new(output.as_slice());
+            let dir_entry_mtime = archive
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap())
+                .find(|e| e.path().unwrap().to_str() == Some("a/"))
+                .unwrap()
+                .header()
+                .mtime()
+                .unwrap();
+            assert_eq!(
+                dir_entry_mtime, expected,
+                "rootfs dir mtime {dir_mtime}, owned {owned}, now {now:?}"
+            );
+            if !owned {
+                implied_outputs
+                    .entry(now.is_some())
+                    .or_default()
+                    .push(output);
+            }
+        }
+        // The implied parent's rootfs mtime (and the current time) must not
+        // affect the layer at all
+        for outputs in implied_outputs.values() {
+            assert_eq!(outputs[0], outputs[1]);
+        }
     }
 
     #[test]
