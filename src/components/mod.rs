@@ -28,6 +28,9 @@ pub const STABILITY_LOOKBACK_DAYS: u64 = 365;
 pub struct ComponentsRepos {
     repos: Vec<Box<dyn ComponentsRepo>>,
     default_mtime_clamp: u64,
+    /// Whether `default_mtime_clamp` is the current time rather than a
+    /// reproducible timestamp.
+    default_mtime_clamp_is_now: bool,
 }
 
 /// Files belonging to a component.
@@ -40,7 +43,8 @@ pub struct Component {
     /// canonical mtime (e.g. the RPM build time), which anchors the whole
     /// layer regardless of when it was written. Repos without a canonical
     /// mtime (bigfiles, xattr) fall back to the most recent file mtime,
-    /// capped by the default clamp.
+    /// capped by the default clamp. So do unclaimed files when the default
+    /// clamp is just the current time.
     pub mtime_clamp: u64,
     /// Probability that the component doesn't change over STABILITY_PERIOD_DAYS.
     /// Used by the packing algorithm.
@@ -155,7 +159,16 @@ impl ComponentsRepos {
         Ok(Self {
             repos,
             default_mtime_clamp,
+            default_mtime_clamp_is_now: false,
         })
+    }
+
+    /// Mark the default mtime clamp as the current time rather than a
+    /// reproducible timestamp (i.e. there was no `SOURCE_DATE_EPOCH` and no
+    /// image `Created`).
+    pub fn default_mtime_clamp_is_now(mut self, is_now: bool) -> Self {
+        self.default_mtime_clamp_is_now = is_now;
+        self
     }
 
     /// Returns true if no repos were loaded.
@@ -238,10 +251,20 @@ impl ComponentsRepos {
         if !unclaimed.is_empty() {
             let size: u64 = unclaimed.values().map(|f| f.size).sum();
             tracing::info!(files = unclaimed.len(), size = %utils::format_size(size), "unclaimed files");
+            // The clamp is also the mtime of parent directories the layer
+            // doesn't own, so if it's just the current time, fall back to the
+            // newest file mtime like repos without canonical mtimes do.
+            // Otherwise the layer would change on every run.
+            let mtime_clamp = if self.default_mtime_clamp_is_now {
+                let newest = unclaimed.values().map(|f| f.mtime).max().unwrap_or(0);
+                newest.min(self.default_mtime_clamp)
+            } else {
+                self.default_mtime_clamp
+            };
             components.insert(
                 UNCLAIMED_COMPONENT.into(),
                 Component {
-                    mtime_clamp: self.default_mtime_clamp,
+                    mtime_clamp,
                     stability: 0.0,
                     files: unclaimed,
                 },
@@ -432,6 +455,7 @@ mod tests {
         let loaded = ComponentsRepos {
             repos,
             default_mtime_clamp: 0,
+            default_mtime_clamp_is_now: false,
         };
 
         let components = loaded.into_components(&rootfs, files).unwrap();
@@ -493,6 +517,7 @@ mod tests {
         let loaded = ComponentsRepos {
             repos,
             default_mtime_clamp: 0,
+            default_mtime_clamp_is_now: false,
         };
 
         let components = loaded.into_components(&rootfs, files).unwrap();

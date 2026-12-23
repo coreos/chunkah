@@ -213,7 +213,8 @@ pub fn run(args: &BuildArgs) -> Result<()> {
         }
     };
 
-    let created_epoch = resolve_created_epoch(args.source_date_epoch, &parsed)?;
+    let (created_epoch, created_epoch_is_now) =
+        resolve_created_epoch(args.source_date_epoch, &parsed)?;
 
     let architecture = args.arch.as_deref().or(parsed.architecture.as_deref());
     // get the current arch if not provided, but even if provided, this
@@ -241,8 +242,9 @@ pub fn run(args: &BuildArgs) -> Result<()> {
 
     warn_ostree_sysroot(&files);
 
-    let repos =
-        ComponentsRepos::load(&rootfs, &files, created_epoch).context("loading components")?;
+    let repos = ComponentsRepos::load(&rootfs, &files, created_epoch)
+        .context("loading components")?
+        .default_mtime_clamp_is_now(created_epoch_is_now);
     if repos.is_empty() {
         anyhow::bail!("no supported component repo found in rootfs");
     }
@@ -453,22 +455,26 @@ struct ManifestComponent {
     files: Vec<String>,
 }
 
-/// Resolve the created epoch from CLI, config, or current time.
+/// Resolve the created epoch from CLI, config, or current time, and whether
+/// it is the current time.
 ///
 /// Priority: explicit `--source-date-epoch` > `Created` from image inspect > current time.
-fn resolve_created_epoch(source_date_epoch: Option<u64>, parsed: &ParsedConfig) -> Result<u64> {
+fn resolve_created_epoch(
+    source_date_epoch: Option<u64>,
+    parsed: &ParsedConfig,
+) -> Result<(u64, bool)> {
     if let Some(epoch) = source_date_epoch {
         tracing::debug!(epoch, "using source date epoch from CLI/env");
-        Ok(epoch)
+        Ok((epoch, false))
     } else if let Some(created) = &parsed.created {
         let epoch =
             utils::parse_rfc3339_epoch(created).context("parsing image created timestamp")?;
         tracing::debug!(epoch, created = %created, "using build date from image config");
-        Ok(epoch)
+        Ok((epoch, false))
     } else {
         let epoch = utils::get_current_epoch()?;
         tracing::debug!(epoch, "using current time as source date epoch");
-        Ok(epoch)
+        Ok((epoch, true))
     }
 }
 

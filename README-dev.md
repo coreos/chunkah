@@ -63,6 +63,8 @@ perform this content-based layer splitting.
   multi-staged build, or standalone.
 - **Zero diff** — Apart from modification time, content is never modified.
 - **Reproducible** — Supports `SOURCE_DATE_EPOCH` for reproducible layers.
+  Parent directories a layer doesn't own (e.g. `/usr/lib`) get the layer's
+  mtime clamp, so their rootfs mtime doesn't affect the layer.
 
 It is a non-goal to support initial building of the root filesystem itself.
 Lots of tools for that exist already. It is also currently a non-goal to
